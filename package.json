@@ -6,7 +6,9 @@
   "type": "commonjs",
   "scripts": {
     "start": "node --env-file=.env src/server.js",
-    "dev": "node --watch --env-file=.env src/server.js"
+    "dev": "node --watch --env-file=.env src/server.js",
+    "test": "node test/integration.sqlite.js",
+    "db:init-sqlite": "node scripts/db-init-sqlite.js"
   },
   "engines": {
     "node": ">=20"

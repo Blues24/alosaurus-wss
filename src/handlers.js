@@ -104,11 +104,13 @@ async function placeBid(ws, id, payload, ctx) {
     const now = new Date();
     const endsMs = new Date(auction.ends_at).getTime();
     const snipeWinMs = Number(item.anti_snipe_win) * 1000;
+    // SQLite driver rejects Date objects; always store as ISO string.
     const extendedUntil = (now.getTime() > endsMs - snipeWinMs)
-      ? new Date(endsMs + snipeWinMs * 2)   // extend by full window again
+      ? new Date(endsMs + snipeWinMs * 2).toISOString()
       : null;
 
     // 7. Insert the new bid; mark the previous active one as overridden.
+    let eIns = null;
     const ins = await c.query(
       `INSERT INTO bids (auction_id, bidder_id, amount, status, version)
        VALUES (?, ?, ?, 0, 1)`,
@@ -131,12 +133,12 @@ async function placeBid(ws, id, payload, ctx) {
 
     // 9. Open / update the escrow hold for this bidder.
     const [eRows] = await c.query(
-      `SELECT id, status FROM escrow_accounts
+      `SELECT id, status, amount FROM escrow_accounts
         WHERE auction_id = ? AND buyer_id = ? AND status = 0`,
       [auctionId, bidderId]
     );
     if (eRows.length === 0) {
-      const eIns = await c.query(
+      eIns = await c.query(
         `INSERT INTO escrow_accounts (auction_id, buyer_id, seller_id, amount, status)
          VALUES (?, ?, ?, ?, 0)`,
         [auctionId, bidderId, auction.seller_id, amount]
@@ -198,8 +200,8 @@ async function placeBid(ws, id, payload, ctx) {
       bidId: newBidId,
       amount: Number(amount),
       highestBidderId: Number(bidderId),
-      extendedUntil: extendedUntil ? extendedUntil.toISOString() : null,
-      escrowId: eRows.length ? eRows[0].id : null,
+      extendedUntil: extendedUntil,
+      escrowId: eRows.length ? eRows[0].id : (eIns ? eIns[0].insertId : null),
     };
   });
 
