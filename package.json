@@ -1,0 +1,19 @@
+{
+  "name": "alosaurus-wss",
+  "version": "1.0.0",
+  "description": "ALOSAURUS realtime auction backend: WebSocket server + MariaDB persistence",
+  "main": "src/server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node --env-file=.env src/server.js",
+    "dev": "node --watch --env-file=.env src/server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "mysql2": "^3.11.0",
+    "ws": "^8.18.0"
+  }
+}
