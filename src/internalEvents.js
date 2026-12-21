@@ -44,13 +44,17 @@ function readBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let bytes = 0;
+    let over = false;
     let isString = false;
     req.on('data', (c) => {
+      // Once over budget, ignore further chunks and stop the stream.
+      if (over) return;
       if (isString === false) isString = typeof c === 'string';
-      bytes += isString ? c.length : c.byteLength ?? c.length;
+      bytes += isString ? Buffer.byteLength(c, 'utf8') : (c.byteLength ?? c.length);
       if (bytes > MAX_BODY_BYTES) {
+        over = true;
         req.destroy?.();
-        reject(new Error('payload too large'));
+        reject(Object.assign(new Error('payload too large'), { statusCode: 413 }));
         return;
       }
       chunks.push(c);
@@ -145,8 +149,9 @@ function createInternalEvents({ userRegistry, log, internalSecret }) {
     let raw;
     try {
       raw = await readBody(req);
-    } catch (_) {
-      res.writeHead(400, { 'Content-Type': 'text/plain' }).end('bad body');
+    } catch (e) {
+      const code = e && e.statusCode === 413 ? 413 : 400;
+      res.writeHead(code, { 'Content-Type': 'text/plain' }).end('bad body');
       return;
     }
 

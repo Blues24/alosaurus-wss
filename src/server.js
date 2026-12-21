@@ -27,7 +27,7 @@ const PORT    = Number(process.env.WS_PORT) || 8080;
 const PATH    = process.env.WS_PATH   || '/ws';
 const HB_SEC  = Number(process.env.HEARTBEAT_INTERVAL) || 15;
 // Shared secret alosaurus-backend-go must send in X-Internal-Secret.
-// Empty = route is open (dev). Set it in prod.
+// The route is CLOSED when unset (503); set a value in prod to enable it.
 const INTERNAL_SECRET = process.env.INTERNAL_SECRET || '';
 
 const log = {
@@ -60,20 +60,21 @@ function verifyOrigin(hreq, socket, head, cb) {
 }
 
 /**
- * Register a user's socket. `userId` comes from the first
- * authenticated `login` action the client sends (see protocol
- * below). Until login, the socket is in allSockets only.
+ * Register a user's socket. `userId` comes from the `login` action
+ * the client sends (validated against the users roster before this
+ * runs). Until login, the socket is in allSockets only.
  */
 function registerUser(userId, ws) {
-  let set = userRegistry.get(userId);
-  if (!set) { set = new Set(); userRegistry.set(userId, set); }
+  const id = Number(userId);
+  let set = userRegistry.get(id);
+  if (!set) { set = new Set(); userRegistry.set(id, set); }
   set.add(ws);
 }
 function unregisterUser(userId, ws) {
-  const set = userRegistry.get(userId);
+  const set = userRegistry.get(Number(userId));
   if (!set) return;
   set.delete(ws);
-  if (set.size === 0) userRegistry.delete(userId);
+  if (set.size === 0) userRegistry.delete(Number(userId));
 }
 
 /* ----------------------------------------------------------------
@@ -86,22 +87,32 @@ function unregisterUser(userId, ws) {
  * ---------------------------------------------------------------- */
 async function handleLogin(ws, msg) {
   const { userId, token } = msg.payload || {};
-  if (!userId) {
-    ws.send(JSON.stringify({ action: 'err', id: msg.id, error: { code: 4001, message: 'login.userId required' } }));
+  const uid = Number(userId);
+  if (!userId || !Number.isInteger(uid) || uid <= 0) {
+    safeSend(ws, { action: 'err', id: msg.id, error: { code: 4001, message: 'login.userId must be a positive integer' } });
     return;
   }
-  // Minimal presence check: user must exist in the roster.
-  const [rows] = await query('SELECT id FROM users WHERE id = ?', [userId]);
+  // Presence + active check: user must exist and not be deactivated.
+  const [rows] = await query('SELECT id, is_active FROM users WHERE id = ?', [uid]);
   if (rows.length === 0) {
-    ws.send(JSON.stringify({ action: 'err', id: msg.id, error: { code: 4040, message: 'user not found' } }));
+    safeSend(ws, { action: 'err', id: msg.id, error: { code: 4040, message: 'user not found' } });
     return;
   }
-  registerUser(userId, ws);
-  ws._userId = userId;
-  ws.send(JSON.stringify({
-    action: 'ok', id: msg.id,
-    data: { loggedIn: userId, heartbeatIntervalSec: HB_SEC },
-  }));
+  if (!rows[0].is_active) {
+    safeSend(ws, { action: 'err', id: msg.id, error: { code: 4003, message: 'user deactivated' } });
+    return;
+  }
+  // Re-login on the same socket must release the previous identity
+  // before claiming a new one, or targeted pushes leak to the old id.
+  if (ws._userId && ws._userId !== uid) unregisterUser(ws._userId, ws);
+  registerUser(uid, ws);
+  ws._userId = uid;
+  safeSend(ws, { action: 'ok', id: msg.id, data: { loggedIn: uid, heartbeatIntervalSec: HB_SEC } });
+}
+
+/** ws.send guard: only write to OPEN sockets. */
+function safeSend(ws, obj) {
+  if (ws.readyState === 1) ws.send(JSON.stringify(obj));
 }
 
 /* ----------------------------------------------------------------
@@ -156,25 +167,33 @@ wss.on('connection', (ws, req) => {
     try {
       msg = JSON.parse(data.toString());
     } catch (_) {
-      ws.send(JSON.stringify({ action: 'err', id: null, error: { code: 4220, message: 'invalid JSON' } }));
+      safeSend(ws, { action: 'err', id: null, error: { code: 4220, message: 'invalid JSON' } });
       return;
     }
     if (!msg.action) {
-      ws.send(JSON.stringify({ action: 'err', id: msg.id ?? null, error: { code: 4221, message: 'missing action' } }));
+      safeSend(ws, { action: 'err', id: msg.id ?? null, error: { code: 4221, message: 'missing action' } });
       return;
     }
     // login is special (needs to run before dispatch).
     if (msg.action === 'login') {
-      await handleLogin(ws, msg);
+      try { await handleLogin(ws, msg); }
+      catch (e) {
+        log.warn(`login failed: ${e.message}`);
+        safeSend(ws, { action: 'err', id: msg.id ?? null, error: { code: 5000, message: 'login failed' } });
+      }
       return;
     }
     // Everything else requires login (ws._userId set).
     if (!ws._userId) {
-      ws.send(JSON.stringify({ action: 'err', id: msg.id ?? null, error: { code: 4010, message: 'login required' } }));
+      safeSend(ws, { action: 'err', id: msg.id ?? null, error: { code: 4010, message: 'login required' } });
       return;
     }
-    const ctx = { userRegistry, engine, log };
-    await dispatch(ws, msg, ctx);
+    const ctx = { userRegistry, engine, log, actorId: ws._userId };
+    try { await dispatch(ws, msg, ctx); }
+    catch (e) {
+      log.error(`dispatch[${msg.action}]: ${e.message}`);
+      safeSend(ws, { action: 'err', id: msg.id ?? null, error: { code: 5000, message: e.message } });
+    }
   });
 
   ws.on('pong', () => { ws.isAlive = true; });
@@ -217,6 +236,13 @@ const engine = createEngine({
   log,
 });
 
+/*
+ * The handshake path check is enforced by WebSocketServer's `path:
+ * PATH` option above (only upgrades when the request URL's path
+ * equals PATH). `verifyOrigin` remains as a hook if a custom origin
+ * policy (Host header allow-list, CORS) is later needed.
+ */
+
 /* ----------------------------------------------------------------
  * Boot sequence
  * ---------------------------------------------------------------- */
@@ -251,7 +277,7 @@ async function shutdown(signal) {
   shuttingDown = true;
   log.info(`shutting down (${signal})`);
 
-  hbTimer.clear();
+  clearInterval(hbTimer);
   engine.stop();
 
   // Close all live sockets with a code clients understand.

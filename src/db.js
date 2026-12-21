@@ -52,7 +52,8 @@ function translateMySQLToSQLite(sql) {
   s = s.replace(/INSERT\s+IGNORE\s+INTO/gi, 'INSERT OR IGNORE INTO');
   s = s.replace(/IFNULL\s*\(/gi, 'COALESCE(');
   s = s.replace(/CURRENT_TIMESTAMP\(3\)/gi, 'CURRENT_TIMESTAMP');
-  s = s.replace(/\bNOW\(\)\s*\+\s*INTERVAL\s+\d+\s+SECOND/gi, "DATETIME('now', '+30 seconds')");
+  s = s.replace(/\bNOW\(\)\s*\+\s*INTERVAL\s+(\d+)\s+SECOND/gi,
+    (m, n) => `DATETIME('now', '+${n} seconds')`);
   s = s.replace(/\bNOW\(\)/gi, "DATETIME('now')");
   s = s.replace(/\s*\+\s*INTERVAL\s+\d+\s+SECOND\s*/g, '');
   s = s.replace(/TIMESTAMP\(3\)/gi, 'TIMESTAMP');
@@ -81,7 +82,14 @@ class SQLiteClient {
   constructor(file = ':memory:') {
     const { DatabaseSync } = require('node:sqlite');
     this.db = new DatabaseSync(file);
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
+    // journal_mode=WAL allows readers during writes; busy_timeout
+    // serialises writers instead of failing immediately. foreign_keys
+    // is per-connection and OFF by default in SQLite, so enable it
+    // explicitly to match MySQL's enforcement behaviour.
+    this.db.exec(
+      'PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; '
+      + 'PRAGMA foreign_keys = ON;'
+    );
     this.conn = {
       query: (sql, p) => this.query(sql, p || []),
       exec:  (sql)    => this.exec(sql),
@@ -112,6 +120,11 @@ class SQLiteClient {
 /**
  * Async mutex: serialises tx() on the shared SQLite connection so
  * two concurrent transactions can never interleave BEGIN/COMMIT.
+ * Nested tx() on the same connection is forbidden: SQLite's
+ * single-writer model means any caller that opens a second
+ * transaction while one is in flight is a logic error, so the
+ * queue guarantees a nested call can only ever observe "not my
+ * turn" and never deadlock.
  */
 function makeTx(connFactory) {
   let chain = Promise.resolve();

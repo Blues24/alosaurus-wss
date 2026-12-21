@@ -17,24 +17,16 @@
 
 const { query, tx } = require('./db');
 const { AUCTION, broadcastToUser } = require('./handlers');
+const { dbTimeToMs, msToDbTime } = require('./timeutil');
 
 /**
- * Parse a DB timestamp (MySQL DATETIME or ISO string) to a Date.
- * Both drivers return these as strings; new Date() on a bare
- * 'YYYY-MM-DD HH:MM:SS' is parsed as local time, so we normalise
- * to ISO first to avoid the local-time bug.
+ * Parse a DB timestamp to epoch ms. See timeutil.js for the rules:
+ * 'YYYY-MM-DD HH:MM:SS' is read as UTC; ISO-8601 offsets are
+ * respected.
  */
-function dbTimeToMs(v) {
-  if (v == null) return null;
-  if (v instanceof Date) return v.getTime();
-  const s = String(v);
-  // MySQL DATETIME 'YYYY-MM-DD HH:MM:SS' -> ISO for Date parsing
-  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(s)
-    ? s.replace(' ', 'T')
-    : s;
-  const t = new Date(iso).getTime();
-  return Number.isFinite(t) ? t : null;
-}
+function parseDbTime(v) { return dbTimeToMs(v); }
+
+function msToDb(ms) { return msToDbTime(ms); }
 
 async function getConfig(conn, key, fallback) {
   const [rows] = await conn.query(
@@ -107,7 +99,8 @@ function createEngine(deps) {
             WHERE id = ? AND status = ?`,
           [AUCTION.ACTIVE, auctionId, AUCTION.SNIPE_HOLD]
         );
-        if (res[0].affectedRows > 0)
+        // query() returns [okPacket, fields] for non-SELECT.
+        if (res.affectedRows > 0)
           log.info(`engine: auction ${auctionId} SNIPE_HOLD -> ACTIVE`);
       }
       return;
@@ -136,6 +129,7 @@ function createEngine(deps) {
       const a = aRows[0];
       if (!a || (a.status !== AUCTION.ACTIVE && a.status !== AUCTION.SNIPE_HOLD))
         return; // somebody already settled/changed it
+      const prevStatus = a.status; // capture BEFORE the UPDATE below
 
       await c.query(
         `UPDATE auctions SET status = ?, settled_at = NOW() WHERE id = ?`,
@@ -169,14 +163,11 @@ function createEngine(deps) {
         );
       }
 
-      const [prevRows] = await c.query(
-        'SELECT status FROM auctions WHERE id = ?', [auctionId]
-      );
       await c.query(
         `INSERT INTO auction_events
            (auction_id, event_type, actor_id, prev_status, new_status, detail_json)
          VALUES (?, 'expired', NULL, ?, ?, ?)`,
-        [auctionId, prevRows[0]?.status ?? 0, AUCTION.EXPIRED,
+        [auctionId, prevStatus, AUCTION.EXPIRED,
          JSON.stringify({ refunded: holds.length })]
       );
       settled = true;
@@ -204,8 +195,9 @@ function createEngine(deps) {
     let staleClosed = 0;
     let applied = false;
     let sold = false; // true only on the winner-credited path
+    let graceMs = 0;
 
-    await tx(async (c) => {
+    const grace = await tx(async (c) => {
       // Re-read the row under lock; only settle if still live and
       // the winner hasn't changed since tick() read it.
       const [aRows] = await c.query(
@@ -215,10 +207,10 @@ function createEngine(deps) {
         [auctionId]
       );
       const cur = aRows[0];
-      if (!cur) return;
+      if (!cur) return 0;
       const status = cur.status;
       if (status !== AUCTION.ACTIVE && status !== AUCTION.SNIPE_HOLD)
-        return; // already settled or expired elsewhere
+        return 0; // already settled or expired elsewhere
 
       amount = Number(cur.current_bid);
       const reserve = Number(cur.reserve_price);
@@ -244,6 +236,12 @@ function createEngine(deps) {
             `INSERT INTO settlement_ledger (escrow_id, auction_id, user_id, delta, type)
              VALUES (?, ?, ?, ?, 2)`,
             [h.id, auctionId, h.buyer_id, Number(h.amount)]);
+          // Notify each refunded bidder (mirrors settleExpired).
+          await c.query(
+            `INSERT INTO notifications (user_id, auction_id, ntype, payload_json)
+             VALUES (?, ?, 'escrow_refunded', ?)`,
+            [h.buyer_id, auctionId,
+             JSON.stringify({ reason: 'below_reserve', amount: Number(h.amount) })]);
         }
         await c.query(
           `INSERT INTO notifications (user_id, auction_id, ntype, payload_json)
@@ -257,16 +255,19 @@ function createEngine(deps) {
            JSON.stringify({ reason: 'below_reserve', amount, reserve })]);
         applied = true;
         // sold stays false: no broadcast, lot went below reserve.
-        return;
+        return 0;
       }
 
-      // 1. Move to ESCROW (transition state; release happens after grace).
+      // 1. Move to ESCROW; the winner's funds stay held in escrow
+      //    until the grace window below elapses, so a dispute can
+      //    still be raised before the sale is finalised.
       await c.query(
         `UPDATE auctions SET status = ?, escrow_ref = ? WHERE id = ?`,
         [AUCTION.ESCROW, `esc-${auctionId}-${Date.now()}`, auctionId]
       );
 
-      // 2. Refund every non-winner hold immediately.
+      // 2. Refund every non-winner hold immediately (they lost at
+      //    the close regardless of the grace window).
       const [stale] = await c.query(
         `SELECT id, buyer_id, amount FROM escrow_accounts
           WHERE auction_id = ? AND status = 0 AND buyer_id != ?`,
@@ -294,61 +295,53 @@ function createEngine(deps) {
       }
       staleClosed = stale.length;
 
-      // 3. Credit the seller + release the winner's hold now (the
-      //    grace window is informational; funds already committed).
-      const [winnerHold] = await c.query(
-        `SELECT id FROM escrow_accounts
-          WHERE auction_id = ? AND buyer_id = ? AND status = 0`,
-        [auctionId, winnerId]
-      );
-      if (winnerHold[0]) {
-        await c.query(
-          `UPDATE users SET wallet_balance = wallet_balance + ? WHERE id = ?`,
-          [amount, sellerId]
-        );
-        await c.query(
-          `UPDATE escrow_accounts SET status = 1, released_at = NOW() WHERE id = ?`,
-          [winnerHold[0].id]
-        );
-        await c.query(
-          `INSERT INTO settlement_ledger (escrow_id, auction_id, user_id, delta, type)
-           VALUES (?, ?, ?, ?, 1)`,
-          [winnerHold[0].id, auctionId, sellerId, amount]
-        );
-      }
-
-      // 4. Mark settled.
-      await c.query(
-        `UPDATE auctions SET status = ?, settled_at = NOW() WHERE id = ?`,
-        [AUCTION.SETTLED, auctionId]
-      );
-
-      // 5. Winner + seller notifications.
+      // 3. escrow_opened event: the winner's hold is now locked in.
       await c.query(
         `INSERT INTO notifications (user_id, auction_id, ntype, payload_json)
-         VALUES (?, ?, 'won', ?)`,
+         VALUES (?, ?, 'escrow_opened', ?)`,
         [winnerId, auctionId, JSON.stringify({ amount })]
       );
       await c.query(
-        `INSERT INTO notifications (user_id, auction_id, ntype, payload_json)
-         VALUES (?, ?, 'escrow_released', ?)`,
-        [sellerId, auctionId, JSON.stringify({ winnerId, amount })]
-      );
-
-      // 6. Event.
-      await c.query(
         `INSERT INTO auction_events
            (auction_id, event_type, actor_id, prev_status, new_status, detail_json)
-         VALUES (?, 'settled', ?, ?, ?, ?)`,
-        [auctionId, winnerId, status, AUCTION.SETTLED,
-         JSON.stringify({ winnerId, sellerId, amount, staleClosed })]
+         VALUES (?, 'escrow_opened', ?, ?, ?, ?)`,
+        [auctionId, winnerId, status, AUCTION.ESCROW,
+         JSON.stringify({ winnerId, amount, staleClosed })]
       );
-      applied = true;
-      sold = true;
+
+      // 4. Grace window: settle now when 0, otherwise defer the
+      //    winner's release until releaseEscrow() fires (below).
+      const graceSec = await getConfig(c, 'settlement_grace_sec', 0);
+      if (graceSec <= 0) {
+        return await finalizeSettlement(c, auctionId, winnerId, sellerId,
+          amount, status, staleClosed);
+      }
+      return graceSec * 1000; // caller schedules releaseEscrow()
     });
 
-    if (!applied) return; // lost the race to another settlement
+    // tx() returns fn's return value: 0 (settled/expired in-transaction
+    // or lost the race) or graceSec*1000 (winner's release is deferred).
+    graceMs = grace;
 
+    if (!applied && graceMs === 0) return; // lost the race
+
+    if (graceMs > 0) {
+      // Defer the final credit by the grace window. The 1s tick has
+      // already stopped tracking this lot; a one-shot timer releases
+      // it. unref() keeps the timer from holding the event loop open
+      // on shutdown (stop() clears these via the timers map).
+      const g = setTimeout(() => {
+        timers.delete(auctionId);
+        releaseEscrow(auctionId, winnerId, sellerId, amount, staleClosed)
+          .catch((e) => log.error(`engine: releaseEscrow ${auctionId}`, e.message));
+      }, graceMs);
+      g.unref();
+      timers.set(auctionId, g);
+      log.info(`engine: auction ${auctionId} ESCROW, releasing in ${graceMs}ms`);
+      return;
+    }
+
+    // graceMs === 0: finalise happened inside the tx above.
     untrack(auctionId);
     log.info(`engine: auction ${auctionId} ${sold ? 'SETTLED' : 'EXPIRED (below reserve)'} -> ${winnerId} @ ${amount}`);
 
@@ -361,6 +354,81 @@ function createEngine(deps) {
       broadcastToUser(userRegistry, winnerId, 'lost',
         { auctionId, reason: 'below_reserve', amount });
     }
+  }
+
+  /**
+   * Final credit: move the winner's held funds to the seller, close
+   * the lot, notify both parties. Shared by the immediate path
+   * (grace = 0, called inside the settleEscrow tx) and the deferred
+   * path (releaseEscrow, called after the grace timer fires).
+   */
+  async function finalizeSettlement(c, auctionId, winnerId, sellerId,
+                                    amount, prevStatus, staleClosed) {
+    const [winnerHold] = await c.query(
+      `SELECT id FROM escrow_accounts
+        WHERE auction_id = ? AND buyer_id = ? AND status = 0`,
+      [auctionId, winnerId]
+    );
+    if (winnerHold[0]) {
+      await c.query(
+        `UPDATE users SET wallet_balance = wallet_balance + ? WHERE id = ?`,
+        [amount, sellerId]
+      );
+      await c.query(
+        `UPDATE escrow_accounts SET status = 1, released_at = NOW() WHERE id = ?`,
+        [winnerHold[0].id]
+      );
+      await c.query(
+        `INSERT INTO settlement_ledger (escrow_id, auction_id, user_id, delta, type)
+         VALUES (?, ?, ?, ?, 1)`,
+        [winnerHold[0].id, auctionId, sellerId, amount]
+      );
+    }
+    await c.query(
+      `UPDATE auctions SET status = ?, settled_at = NOW() WHERE id = ?`,
+      [AUCTION.SETTLED, auctionId]
+    );
+    await c.query(
+      `INSERT INTO notifications (user_id, auction_id, ntype, payload_json)
+       VALUES (?, ?, 'won', ?)`,
+      [winnerId, auctionId, JSON.stringify({ amount })]
+    );
+    await c.query(
+      `INSERT INTO notifications (user_id, auction_id, ntype, payload_json)
+       VALUES (?, ?, 'escrow_released', ?)`,
+      [sellerId, auctionId, JSON.stringify({ winnerId, amount })]
+    );
+    await c.query(
+      `INSERT INTO auction_events
+         (auction_id, event_type, actor_id, prev_status, new_status, detail_json)
+       VALUES (?, 'settled', ?, ?, ?, ?)`,
+      [auctionId, winnerId, prevStatus, AUCTION.SETTLED,
+       JSON.stringify({ winnerId, sellerId, amount, staleClosed })]
+    );
+  }
+
+  /**
+   * Deferred settlement: run after settlement_grace_sec elapses.
+   * Re-locks the row and refuses to run if the lot was cancelled /
+   * refunded out of band during the grace window.
+   */
+  async function releaseEscrow(auctionId, winnerId, sellerId, amount, staleClosed) {
+    await tx(async (c) => {
+      const [rows] = await c.query(
+        'SELECT status, current_bid, highest_bidder FROM auctions WHERE id = ? FOR UPDATE',
+        [auctionId]
+      );
+      const a = rows[0];
+      if (!a || a.status !== AUCTION.ESCROW) return; // cancelled / settled elsewhere
+      await finalizeSettlement(c, auctionId, winnerId, sellerId,
+        Number(a.current_bid), AUCTION.ESCROW, staleClosed);
+    });
+    untrack(auctionId);
+    log.info(`engine: auction ${auctionId} SETTLED (after grace) -> ${winnerId} @ ${amount}`);
+    broadcastToUser(userRegistry, winnerId, 'won',
+      { auctionId, amount, sellerId });
+    broadcastToUser(userRegistry, sellerId, 'sold',
+      { auctionId, buyerId: winnerId, amount });
   }
 
   function untrack(auctionId) {
@@ -430,7 +498,7 @@ function createEngine(deps) {
 
   /** Stop all timers. Call on graceful shutdown. */
   function stop() {
-    for (const [, t] of timers) { clearInterval(t); timers.delete(t); }
+    for (const [auctionId, t] of timers) { clearInterval(t); timers.delete(auctionId); }
     runningTicks.clear();
     log.info('engine: all timers stopped');
   }
@@ -443,4 +511,4 @@ function createEngine(deps) {
   };
 }
 
-module.exports = { createEngine, dbTimeToMs };
+module.exports = { createEngine, parseDbTime, msToDb };

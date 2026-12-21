@@ -21,6 +21,7 @@
 'use strict';
 
 const { query, tx } = require('./db');
+const { dbTimeToMs, msToDbTime } = require('./timeutil');
 
 /* ------------------------------------------------------------------
  * Auction status constants (mirrors schema.sql comments)
@@ -34,10 +35,10 @@ const AUCTION = Object.freeze({
  * ------------------------------------------------------------------ */
 
 function ok(ws, id, data) {
-  ws.send(JSON.stringify({ action: 'ok', id, data }));
+  if (ws.readyState === 1) ws.send(JSON.stringify({ action: 'ok', id, data }));
 }
 function err(ws, id, code, message) {
-  ws.send(JSON.stringify({ action: 'err', id, error: { code, message } }));
+  if (ws.readyState === 1) ws.send(JSON.stringify({ action: 'err', id, error: { code, message } }));
 }
 
 /** Fan out a push to every open socket registered under `userId`. */
@@ -54,13 +55,17 @@ function broadcastToUser(userRegistry, userId, action, data) {
  * Core: place a bid with row-level lock + escrow hold
  * ------------------------------------------------------------------ */
 async function placeBid(ws, id, payload, ctx) {
-  const { auctionId, bidderId, amount } = payload;
+  const { auctionId, amount } = payload;
+  // The bidder is always the logged-in identity on this socket
+  // (ctx.actorId, set by handleLogin); a client-supplied bidderId
+  // would let one socket debit another user's wallet.
+  const bidderId = ctx && ctx.actorId;
 
   // Amount is money: coerce to a finite number and round to cents so
   // the DECIMAL(12,2) column never sees float drift.
   const amt = Math.round(Number(amount) * 100) / 100;
   if (!auctionId || !bidderId || !Number.isFinite(amt) || !(amt > 0)) {
-    return err(ws, id, 4000, 'auctionId, bidderId, and finite amount > 0 required');
+    return err(ws, id, 4000, 'login required; auctionId and finite amount > 0');
   }
 
   let result;
@@ -85,6 +90,16 @@ async function placeBid(ws, id, payload, ctx) {
     const item = iRows[0];
     if (!item) return void (result = { err: 4041, msg: 'Item not found' });
 
+    // 2b. Clock check first: a bid must land before the effective end
+    //    (ends_at or any snipe extension). Runs before amount
+    //    validation so a late bid gets 4002, not a confusing 4001.
+    const nowMs = Date.now();
+    const endsMs = dbTimeToMs(auction.ends_at) ?? 0;
+    const extMs = auction.extended_until ? (dbTimeToMs(auction.extended_until) || 0) : 0;
+    const effectiveEndMs = Math.max(endsMs, extMs);
+    if (nowMs >= effectiveEndMs)
+      return void (result = { err: 4002, msg: 'Auction has ended' });
+
     // 3. Validate amount against current bid + increment.
     //    First bid (no winner yet) may open at exactly starting_bid;
     //    later bids must exceed the current bid by at least the
@@ -98,9 +113,10 @@ async function placeBid(ws, id, payload, ctx) {
       return void (result = { err: 4001, msg: `Bid must be >= ${minNext.toFixed(2)}` });
 
     // 3b. Reserve price (hidden floor): reject bids below it so the
-    //    lot cannot settle below the seller's minimum.
+    //    lot cannot settle below the seller's minimum. The response
+    //    deliberately does NOT disclose the reserve amount.
     if (item.reserve_price != null && amt < Number(item.reserve_price))
-      return void (result = { err: 4005, msg: 'Bid below reserve price' });
+      return void (result = { err: 4005, msg: 'Bid rejected' });
 
     // 4. Verify bidder is not the seller.
     if (Number(bidderId) === Number(auction.seller_id))
@@ -126,13 +142,13 @@ async function placeBid(ws, id, payload, ctx) {
     if (Number(user.wallet_balance) < walletNeeded)
       return void (result = { err: 4004, msg: 'Insufficient wallet balance' });
 
-    // 6. Anti-snipe: if we're inside the snipe window, extend ends_at.
-    const now = new Date();
-    const endsMs = new Date(auction.ends_at).getTime();
+    // 6. Anti-snipe: if we're inside the snipe window, extend the
+    //    effective end. The extension anchors to extended_until when
+    //    a previous snipe already pushed the clock back; otherwise
+    //    it anchors to ends_at. effectiveEndMs was computed in 2b.
     const snipeWinMs = Number(item.anti_snipe_win) * 1000;
-    // SQLite driver rejects Date objects; always store as ISO string.
-    const extendedUntil = (now.getTime() > endsMs - snipeWinMs)
-      ? new Date(endsMs + snipeWinMs * 2).toISOString()
+    const extendedUntil = (nowMs > effectiveEndMs - snipeWinMs)
+      ? msToDbTime(effectiveEndMs + snipeWinMs * 2)
       : null;
 
     // 7. Insert the new bid; mark the previous active one as overridden.
@@ -238,8 +254,10 @@ async function handlePing(ws, id) {
 }
 
 async function handleWatch(ws, id, payload, ctx) {
-  const { userId, auctionId } = payload;
-  if (!userId || !auctionId) return err(ws, id, 4000, 'userId and auctionId required');
+  const { auctionId } = payload;
+  const userId = ctx && ctx.actorId;
+  if (!userId) return err(ws, id, 4000, 'login required');
+  if (!auctionId) return err(ws, id, 4000, 'auctionId required');
   await query(
     `INSERT IGNORE INTO auction_watchers (user_id, auction_id) VALUES (?, ?)`,
     [userId, auctionId]
@@ -248,8 +266,10 @@ async function handleWatch(ws, id, payload, ctx) {
 }
 
 async function handleUnwatch(ws, id, payload, ctx) {
-  const { userId, auctionId } = payload;
-  if (!userId || !auctionId) return err(ws, id, 4000, 'userId and auctionId required');
+  const { auctionId } = payload;
+  const userId = ctx && ctx.actorId;
+  if (!userId) return err(ws, id, 4000, 'login required');
+  if (!auctionId) return err(ws, id, 4000, 'auctionId required');
   await query(
     `DELETE FROM auction_watchers WHERE user_id = ? AND auction_id = ?`,
     [userId, auctionId]
@@ -293,7 +313,10 @@ async function handleItem(ws, id, payload, ctx) {
 async function handleListAuctions(ws, id, payload, ctx) {
   const VALID = Object.values(AUCTION);
   const status = VALID.includes(payload.status) ? payload.status : AUCTION.ACTIVE;
-  const limit = Math.min(Math.max(Number(payload.limit) || 50, 1), 200);
+  const limit = Math.min(
+    Math.max(Math.trunc(Number(payload.limit) || 50), 1),
+    200
+  );
   const [rows] = await query(
     `SELECT a.*, i.title AS item_title, i.item_type,
             i.starting_bid, i.min_increment
@@ -307,12 +330,15 @@ async function handleListAuctions(ws, id, payload, ctx) {
 }
 
 async function handleEscrowStatus(ws, id, payload, ctx) {
-  const { auctionId, userId } = payload;
+  const { auctionId } = payload;
+  const userId = ctx && ctx.actorId;
   if (!auctionId) return err(ws, id, 4000, 'auctionId required');
+  if (!userId) return err(ws, id, 4000, 'login required');
   // A user may inspect escrow state only for lots they participate in
   // (as bidder or as the lot's seller); admin may inspect any lot.
+  // The identity is the socket's logged-in user, not client-supplied.
   let allowed = false;
-  if (userId) {
+  {
     const [me] = await query('SELECT role FROM users WHERE id = ?', [userId]);
     if (me[0] && me[0].role === 'admin') {
       allowed = true;
@@ -342,9 +368,18 @@ async function handleEscrowStatus(ws, id, payload, ctx) {
 }
 
 async function handleNotifyRead(ws, id, payload, ctx) {
-  const { userId, notifIds } = payload;
-  if (!userId) return err(ws, id, 4000, 'userId required');
-  if (Array.isArray(notifIds) && notifIds.length > 0) {
+  const userId = ctx && ctx.actorId;
+  if (!userId) return err(ws, id, 4000, 'login required');
+  let { notifIds } = payload || {};
+  if (notifIds != null) {
+    // Cap the batch and keep only numeric ids so the IN-list can't
+    // be weaponised with a huge or malformed array.
+    const clean = Array.isArray(notifIds)
+      ? notifIds.map(Number).filter((n) => Number.isInteger(n) && n > 0)
+      : [];
+    notifIds = clean.slice(0, 100);
+  }
+  if (notifIds && notifIds.length > 0) {
     const placeholders = notifIds.map(() => '?').join(',');
     await query(
       `UPDATE notifications SET is_read = 1 WHERE user_id = ? AND id IN (${placeholders})`,
@@ -362,7 +397,7 @@ async function handleNotifyRead(ws, id, payload, ctx) {
 /* ------------------------------------------------------------------
  * Router
  * ------------------------------------------------------------------ */
-const ROUTES = {
+const ROUTES = Object.freeze({
   ping:          handlePing,
   watch:         handleWatch,
   unwatch:       handleUnwatch,
@@ -372,17 +407,24 @@ const ROUTES = {
   list_auctions: handleListAuctions,
   escrow_status: handleEscrowStatus,
   notify:        handleNotifyRead,
-};
+});
 
 /**
  * Dispatch one parsed WS message.
  * @param {import('ws').WebSocket} ws
  * @param {object} msg — parsed JSON
- * @param {object} ctx — { userRegistry, engine }
+ * @param {object} ctx — { userRegistry, engine, actorId, log }
  */
 async function dispatch(ws, msg, ctx) {
+  // Identity for authz comes from the socket's logged-in user
+  // (ws._userId, set by handleLogin), never from the client payload.
+  ctx = { ...ctx, actorId: ctx.actorId ?? ws._userId };
+  // Object.hasOwn stops action="toString" resolving to
+  // Object.prototype.toString and being invoked.
+  if (!Object.hasOwn(ROUTES, msg.action)) {
+    return err(ws, msg.id ?? null, 4040, `Unknown action: ${msg.action}`);
+  }
   const handler = ROUTES[msg.action];
-  if (!handler) return err(ws, msg.id ?? null, 4040, `Unknown action: ${msg.action}`);
   try {
     await handler(ws, msg.id ?? null, msg.payload || {}, ctx);
   } catch (e) {

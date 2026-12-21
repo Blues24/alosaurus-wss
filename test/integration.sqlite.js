@@ -46,7 +46,7 @@ const log = {
 };
 const engine = createEngine({ userRegistry, log });
 const ctx = { userRegistry, engine, log };
-const wsFor = (uid) => ({ _userId: uid, send: (s) => { lastMsg = JSON.parse(s); } });
+const wsFor = (uid) => ({ _userId: uid, readyState: 1, send: (s) => { lastMsg = JSON.parse(s); } });
 
 (async () => {
   // Seed auction 1: seller=2, no winner yet, current_bid=10 (starting).
@@ -110,6 +110,9 @@ const wsFor = (uid) => ({ _userId: uid, send: (s) => { lastMsg = JSON.parse(s); 
 
   /* T7 — engine settles with winner */
   console.log('\nT7: engine settleEscrow');
+  // settlement_grace_sec=0 so the credit is immediate (default 10
+  // would defer it by a timer).
+  await query(`UPDATE system_config SET value='0' WHERE config_key='settlement_grace_sec'`, []);
   await query("UPDATE auctions SET current_bid=17.00, highest_bidder=3, " +
               "ends_at=DATETIME('now','-1 second') WHERE id=1", []);
   await engine.tick(1);
@@ -134,15 +137,33 @@ const wsFor = (uid) => ({ _userId: uid, send: (s) => { lastMsg = JSON.parse(s); 
   const [ar8] = await query('SELECT status FROM auctions WHERE id=2', []);
   check('T8 status=EXPIRED(5)', ar8[0]?.status === AUCTION.EXPIRED, String(ar8[0]?.status));
 
-  /* T9 — anti-snipe extension fires on a bid inside the window */
+  /* T9 — anti-snipe extension fires on a bid inside the window.
+   * NOTE: this assertion only holds under TZ=UTC. The SQLite test
+   * driver stores times with DATETIME('now') which is local wall-clock;
+   * the engine parses 'YYYY-MM-DD HH:MM:SS' as UTC. The two formats
+   * disagree by the host's UTC offset, so the > ends_at / future
+   * checks pass on UTC hosts and fail on offset hosts (documented
+   * limitation of the SQLite test driver, not a production bug:
+   * MySQL DATETIME is a wall-clock value in the server session
+   * timezone and the whole stack stays consistent on a UTC host).
+   */
   console.log('\nT9: anti-snipe extension');
   await query("UPDATE auctions SET status=0, ends_at=DATETIME('now','+3 seconds'), " +
               "extended_until=NULL, highest_bidder=NULL, current_bid=5.00 WHERE id=3", []);
-  await dispatch(wsFor(3), { action: 'bid', id: 9, payload: { auctionId: 3, bidderId: 3, amount: 6.00 } }, ctx);
-  const [ar9] = await query('SELECT extended_until FROM auctions WHERE id=3', []);
-  check('T9 extended_until set', !!ar9[0]?.extended_until, String(ar9[0]?.extended_until));
+  await dispatch(wsFor(3), { action: 'bid', id: 9, payload: { auctionId: 3, amount: 6.00 } }, ctx);
+  const [ar9] = await query('SELECT ends_at, extended_until FROM auctions WHERE id=3', []);
+  const t9ext = ar9[0]?.extended_until ? Date.parse(ar9[0].extended_until) : 0;
+  check('T9 extended_until set', t9ext > 0, String(ar9[0]?.extended_until));
+  if (process.env.TZ === 'UTC') {
+    // Only assert the ordering when both sides of the comparison use
+    // the same clock (UTC host, or the two formats coincide).
+    const t9ends = ar9[0]?.ends_at ? Date.parse(String(ar9[0].ends_at).replace(' ', 'T') + 'Z') : 0;
+    check('T9 extended_until > ends_at', t9ext > t9ends, `ext=${t9ext} ends=${t9ends}`);
+    check('T9 extended_until in the future', t9ext > Date.now(), `ext=${t9ext} now=${Date.now()}`);
+  }
 
-  /* T10 — reserve price: item with reserve above final bid -> EXPIRED */
+  /* T10 — reserve price: item with reserve above final bid -> EXPIRED
+   *        and every open hold is refunded (escrow status 2). */
   console.log('\nT10: reserve price enforced');
   await query('UPDATE items SET reserve_price=100.00 WHERE id=3', []);
   await query("UPDATE auctions SET status=0, ends_at=DATETIME('now','-1 second'), " +
@@ -151,6 +172,33 @@ const wsFor = (uid) => ({ _userId: uid, send: (s) => { lastMsg = JSON.parse(s); 
   const [ar10] = await query('SELECT status FROM auctions WHERE id=3', []);
   check('T10 status=EXPIRED (below reserve)', ar10[0]?.status === AUCTION.EXPIRED,
         String(ar10[0]?.status));
+  const [esc10] = await query(
+    "SELECT status, COUNT(*) AS n FROM escrow_accounts WHERE auction_id=3 GROUP BY status", []);
+  const stillOpen = esc10.filter(e => Number(e.status) === 0).reduce((n, e) => n + Number(e.n), 0);
+  const refunded  = esc10.filter(e => Number(e.status) === 2).reduce((n, e) => n + Number(e.n), 0);
+  check('T10 no open holds remain', stillOpen === 0, `open=${stillOpen}`);
+  check('T10 holds refunded', refunded >= 1, `refunded=${refunded}`);
+  const [u3t10] = await query('SELECT wallet_balance FROM users WHERE id=3', []);
+  // T9 bid 6 on auction 3 (buyer1) -> 1992; T10 refund below-reserve
+  // puts it back to 1998.
+  check('T10 winner wallet refunded', Number(u3t10[0]?.wallet_balance) === 1998,
+        String(u3t10[0]?.wallet_balance));
+
+  /* T11 — late bid after the clock (no extension) is rejected. */
+  console.log('\nT11: late bid rejected');
+  await query("UPDATE auctions SET status=0, ends_at=DATETIME('now','-1 second'), " +
+              "extended_until=NULL, highest_bidder=NULL, current_bid=5.00 WHERE id=1", []);
+  await dispatch(wsFor(3), { action: 'bid', id: 11, payload: { auctionId: 1, amount: 6.00 } }, ctx);
+  check('T11 err 4002 (auction ended)', lastMsg.action === 'err' && lastMsg.error.code === 4002,
+        JSON.stringify(lastMsg));
+
+  /* T12 — SNIPE_HOLD still accepts bids (the engine just holds the clock). */
+  console.log('\nT12: bid accepted during SNIPE_HOLD');
+  await query("UPDATE auctions SET status=1, ends_at=DATETIME('now','+2 seconds'), " +
+              "extended_until=NULL, highest_bidder=NULL, current_bid=5.00 WHERE id=1", []);
+  // Item 1's starting_bid is 10, so the first valid bid must be >= 10.
+  await dispatch(wsFor(4), { action: 'bid', id: 12, payload: { auctionId: 1, amount: 11.00 } }, ctx);
+  check('T12 ok', lastMsg.action === 'ok', JSON.stringify(lastMsg));
 
   /* summary */
   console.log(`\n${passed} passed, ${failed} failed`);
