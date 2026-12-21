@@ -45,24 +45,28 @@ function readBody(req) {
     const chunks = [];
     let bytes = 0;
     let over = false;
-    let isString = false;
+    let hasString = false;
     req.on('data', (c) => {
       // Once over budget, ignore further chunks and stop the stream.
       if (over) return;
-      if (isString === false) isString = typeof c === 'string';
-      bytes += isString ? Buffer.byteLength(c, 'utf8') : (c.byteLength ?? c.length);
+      const chunkIsStr = typeof c === 'string';
+      if (chunkIsStr) hasString = true;
+      bytes += chunkIsStr ? Buffer.byteLength(c, 'utf8') : (c.byteLength ?? c.length);
       if (bytes > MAX_BODY_BYTES) {
         over = true;
-        req.destroy?.();
+        // Pause (don't destroy synchronously) so the caller can flush
+        // the HTTP 413 response before closing the socket.
+        req.pause?.();
         reject(Object.assign(new Error('payload too large'), { statusCode: 413 }));
         return;
       }
       chunks.push(c);
     });
     req.on('end', () => {
-      const raw = isString
-        ? chunks.join('')
-        : Buffer.concat(chunks.map(c => typeof c === 'string' ? Buffer.from(c) : c));
+      if (over) return;
+      const raw = !hasString
+        ? Buffer.concat(chunks)
+        : Buffer.concat(chunks.map((c) => typeof c === 'string' ? Buffer.from(c, 'utf8') : c));
       resolve(raw);
     });
     req.on('error', reject);
@@ -72,7 +76,7 @@ function readBody(req) {
 /** Constant-time secret comparison (length-safe via digests). */
 function secretOk(headerValue, expected) {
   if (!expected) return false; // route is closed without a configured secret
-  if (headerValue == null) return false;
+  if (typeof headerValue !== 'string') return false;
   return crypto.timingSafeEqual(
     crypto.createHash('sha256').update(headerValue).digest(),
     crypto.createHash('sha256').update(expected).digest(),
@@ -92,7 +96,12 @@ function secretOk(headerValue, expected) {
 function targetsFor(event, data) {
   const t = new Set();
   const add = (v) => {
-    if (v != null && Number(v) > 0) t.add(Number(v));
+    if (typeof v === 'number' && Number.isSafeInteger(v) && v > 0) {
+      t.add(v);
+    } else if (typeof v === 'string' && /^\d+$/.test(v.trim())) {
+      const n = Number(v.trim());
+      if (Number.isSafeInteger(n) && n > 0) t.add(n);
+    }
   };
   switch (event) {
     case 'bid.placed':
@@ -150,8 +159,12 @@ function createInternalEvents({ userRegistry, log, internalSecret }) {
     try {
       raw = await readBody(req);
     } catch (e) {
-      const code = e && e.statusCode === 413 ? 413 : 400;
-      res.writeHead(code, { 'Content-Type': 'text/plain' }).end('bad body');
+      if (e && e.statusCode === 413) {
+        res.writeHead(413, { 'Content-Type': 'text/plain', Connection: 'close' })
+          .end('payload too large', () => req.destroy?.());
+        return;
+      }
+      res.writeHead(400, { 'Content-Type': 'text/plain' }).end('bad body');
       return;
     }
 
@@ -163,14 +176,14 @@ function createInternalEvents({ userRegistry, log, internalSecret }) {
         .end(JSON.stringify({ error: 'invalid json' }));
       return;
     }
-    if (!env || typeof env.event !== 'string') {
+    if (!env || typeof env.event !== 'string' || !env.event) {
       res.writeHead(422, { 'Content-Type': 'application/json' })
         .end(JSON.stringify({ error: 'event required' }));
       return;
     }
 
     const event = env.event;
-    const data = env.data;
+    const data = env.data ?? null;
     const ids = targetsFor(event, data);
 
     const frame = JSON.stringify({ action: 'push', data: { [event]: data } });
@@ -179,7 +192,9 @@ function createInternalEvents({ userRegistry, log, internalSecret }) {
       if (!set) return 0;
       let n = 0;
       for (const ws of set) {
-        if (ws.readyState === 1) { ws.send(frame); n++; }
+        if (ws.readyState === 1) {
+          try { ws.send(frame); n++; } catch (_) {}
+        }
       }
       return n;
     };

@@ -53,8 +53,8 @@ function translateMySQLToSQLite(sql) {
   s = s.replace(/IFNULL\s*\(/gi, 'COALESCE(');
   s = s.replace(/CURRENT_TIMESTAMP\(3\)/gi, 'CURRENT_TIMESTAMP');
   s = s.replace(/\bNOW\(\)\s*\+\s*INTERVAL\s+(\d+)\s+SECOND/gi,
-    (m, n) => `DATETIME('now', '+${n} seconds')`);
-  s = s.replace(/\bNOW\(\)/gi, "DATETIME('now')");
+    (m, n) => `DATETIME('now', '+7 hours', '+${n} seconds')`);
+  s = s.replace(/\bNOW\(\)/gi, "DATETIME('now', '+7 hours')");
   s = s.replace(/\s*\+\s*INTERVAL\s+\d+\s+SECOND\s*/g, '');
   s = s.replace(/TIMESTAMP\(3\)/gi, 'TIMESTAMP');
   s = s.replace(/\bENUM\s*\(([^)]*)\)/gi, 'TEXT');
@@ -66,8 +66,20 @@ function translateMySQLToSQLite(sql) {
   s = s.replace(/\bUNSIGNED\b/g, '');
   s = s.replace(/ON\s+UPDATE\s+CURRENT_TIMESTAMP/gi, '');
   s = s.replace(/\bAUTO_INCREMENT/gi, 'AUTOINCREMENT');
-  s = s.replace(/(id\s+)INTEGER\s+NOT\s+NULL\s+AUTOINCREMENT/gi, '$1INTEGER PRIMARY KEY AUTOINCREMENT');
-  s = s.replace(/,\s*PRIMARY KEY\s*\(\s*\w+\s*\)/g, '');
+  // Promote AUTO_INCREMENT columns to inline PRIMARY KEY AUTOINCREMENT and
+  // drop only the matching trailing PRIMARY KEY (col) clause per statement,
+  // preserving PRIMARY KEY on non-autoincrement tables (e.g. system_config).
+  s = s.split(';').map((stmt) => {
+    let promotedCol = null;
+    let out = stmt.replace(/\b(\w+)\s+INTEGER\s+NOT\s+NULL\s+AUTOINCREMENT\b/gi, (_, col) => {
+      promotedCol = col;
+      return `${col} INTEGER PRIMARY KEY AUTOINCREMENT`;
+    });
+    if (promotedCol) {
+      out = out.replace(new RegExp(`,\\s*PRIMARY KEY\\s*\\(\\s*${promotedCol}\\s*\\)`, 'i'), '');
+    }
+    return out;
+  }).join(';');
   s = s.replace(/ENGINE\s*=\s*\w+/gi, '');
   s = s.replace(/CHARACTER\s+SET\s+\w+/gi, '');
   s = s.replace(/\bCOLLATE\s+\w+/gi, '');
@@ -177,6 +189,8 @@ if (driver === 'sqlite') {
     queueLimit: 0,
     connectionLimit: Number(process.env.DB_POOL_SIZE) || 4,
     charset: 'utf8mb4',
+    dateStrings: true,
+    timezone: '+07:00',
     idleTimeout: 30_000,
   });
   query = (sql, params) => pool.query(sql, params || []);
@@ -195,7 +209,10 @@ if (driver === 'sqlite') {
     }
   };
   close = async function close(timeoutMs = 5000) {
-    const t = setTimeout(() => { try { pool.pool.closeAllConnections(); } catch (_) {} }, timeoutMs);
+    const t = setTimeout(() => {
+      try { if (typeof pool.pool?.end === 'function') pool.pool.end(); } catch (_) {}
+    }, timeoutMs);
+    t.unref();
     try { await pool.end(); } catch (_) { /* pool already closed */ }
     clearTimeout(t);
   };

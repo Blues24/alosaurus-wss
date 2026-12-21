@@ -76,7 +76,7 @@ test('targetsFor falls back to room-level when no winner', () => {
   assert.deepStrictEqual(targetsFor('auction.ended', { sesi_id: 2, winner_id: null, reason: 'dibatalkan-no-winner' }), []);
 });
 
-test('unknown event resolves to room-level', () => {
+test('unknown event resolves to no targets', () => {
   assert.deepStrictEqual(targetsFor('some.future.event', {}), []);
 });
 
@@ -152,4 +152,109 @@ test('non-POST is 405', async () => {
   const handler = createInternalEvents({ userRegistry: reg.m, log: { warn: () => {}, info: () => {} }, internalSecret: 's3cret' });
   const res = await post(handler, { method: 'GET' });
   assert.strictEqual(res._code, 405);
+});
+
+test('non-string x-internal-secret returns 401 (no throw)', async () => {
+  const reg = registry();
+  const handler = createInternalEvents({ userRegistry: reg.m, log: { warn: () => {}, info: () => {} }, internalSecret: 's3cret' });
+  const req = {
+    method: 'POST',
+    headers: { 'x-internal-secret': ['s3cret'] },
+    on(ev, fn) {
+      if (ev === 'data') fn('{}');
+      if (ev === 'end') fn();
+      return req;
+    },
+  };
+  const res = {
+    _code: null, _body: null,
+    writeHead(c) { this._code = c; return this; },
+    end(b) { this._body = b; },
+  };
+  await handler(req, res);
+  assert.strictEqual(res._code, 401);
+});
+
+test('mixed Buffer + UTF-8 string chunks over 1 MiB return 413', async () => {
+  const reg = registry();
+  const handler = createInternalEvents({ userRegistry: reg.m, log: { warn: () => {}, info: () => {} }, internalSecret: 's3cret' });
+  const bigUtf8 = 'é'.repeat(600000); // 600k chars, 1.2 MiB in UTF-8
+  const req = {
+    method: 'POST',
+    headers: { 'x-internal-secret': 's3cret' },
+    destroy() {},
+    on(ev, fn) {
+      if (ev === 'data') {
+        fn(Buffer.from('{"event":"bid.placed","data":'));
+        fn(bigUtf8);
+      }
+      if (ev === 'end') fn();
+      return req;
+    },
+  };
+  const res = {
+    _code: null, _body: null,
+    writeHead(c) { this._code = c; return this; },
+    end(b) { this._body = b; },
+  };
+  await handler(req, res);
+  assert.strictEqual(res._code, 413);
+});
+
+test('targetsFor rejects boolean and non-integer ids', () => {
+  assert.deepStrictEqual(targetsFor('bid.placed', { bidder_id: true, previous_winner: 1.5 }), []);
+  assert.deepStrictEqual(targetsFor('auction.settled', { winner_id: '7' }), [7]);
+});
+
+test('throwing socket during fanout does not block other sockets', async () => {
+  const reg = registry();
+  const bad = { readyState: 1, send() { throw new Error('broken pipe'); } };
+  const good = fakeSocket();
+  reg.add(5, bad);
+  reg.add(9, good);
+  const handler = createInternalEvents({ userRegistry: reg.m, log: { warn: () => {}, info: () => {} }, internalSecret: 's3cret' });
+  const res = await post(handler, {
+    secret: 's3cret',
+    body: { event: 'bid.placed', data: { bidder_id: 5, previous_winner: 9 } },
+  });
+  assert.strictEqual(res._code, 202);
+  assert.strictEqual(JSON.parse(res._body).delivered, 1);
+  assert.strictEqual(good._sent.length, 1);
+});
+
+test('invalid JSON returns 400 and missing/empty event returns 422', async () => {
+  const reg = registry();
+  const handler = createInternalEvents({ userRegistry: reg.m, log: { warn: () => {}, info: () => {} }, internalSecret: 's3cret' });
+  const badJson = await post(handler, { secret: 's3cret', bodyStr: '{bad' });
+  assert.strictEqual(badJson._code, 400);
+  const emptyEvt = await post(handler, { secret: 's3cret', body: { event: '' } });
+  assert.strictEqual(emptyEvt._code, 422);
+  const missingEvt = await post(handler, { secret: 's3cret', body: {} });
+  assert.strictEqual(missingEvt._code, 422);
+});
+
+test('oversized body over real HTTP returns 413 instead of dropping socket', async () => {
+  const http = require('node:http');
+  const reg = registry();
+  const handler = createInternalEvents({ userRegistry: reg.m, log: { warn: () => {}, info: () => {} }, internalSecret: 's3cret' });
+  const srv = http.createServer((req, res) => { handler(req, res).catch(() => { res.statusCode = 500; res.end(); }); });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  try {
+    const port = srv.address().port;
+    const body = 'x'.repeat((1 << 20) + 1024);
+    const status = await new Promise((resolve, reject) => {
+      const req = http.request({
+        hostname: '127.0.0.1', port, path: '/internal/events', method: 'POST',
+        headers: { 'x-internal-secret': 's3cret', 'content-length': Buffer.byteLength(body) },
+      }, (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode));
+      });
+      req.on('error', reject);
+      req.end(body);
+    });
+    assert.strictEqual(status, 413);
+  } finally {
+    await new Promise((r) => srv.close(r));
+  }
 });

@@ -122,10 +122,12 @@ CREATE TABLE IF NOT EXISTS escrow_accounts (
   status        TINYINT      NOT NULL DEFAULT 0,  -- 0=holding 1=released 2=refunded
   locked_at     DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
   released_at   DATETIME     NULL,
+  -- Non-null only while status=0 (holding) so UNIQUE enforces at most
+  -- one active hold per (auction, buyer) while allowing unlimited
+  -- released (1) and refunded (2) history rows in both MySQL and SQLite.
+  active_key    TINYINT GENERATED ALWAYS AS (CASE WHEN status = 0 THEN 1 ELSE NULL END) STORED,
   PRIMARY KEY (id),
-  -- At most one active hold per (auction, buyer); released/refunded
-  -- rows accumulate as history.
-  CONSTRAINT uq_escrow_active UNIQUE KEY (auction_id, buyer_id, status),
+  UNIQUE KEY uq_escrow_active (auction_id, buyer_id, active_key),
   KEY idx_escrow_auction (auction_id),
   CONSTRAINT fk_escrow_auction FOREIGN KEY (auction_id) REFERENCES auctions (id),
   CONSTRAINT fk_escrow_buyer   FOREIGN KEY (buyer_id)   REFERENCES users (id),

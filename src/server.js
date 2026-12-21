@@ -12,12 +12,15 @@
  */
 'use strict';
 
+if (!process.env.TZ) process.env.TZ = 'Asia/Jakarta';
+
 const http = require('http');
 const { WebSocketServer, WebSocket } = require('ws');
 const { pool, query, close: closeDb } = require('./db');
-const { dispatch } = require('./handlers');
+const { dispatch, parsePosInt } = require('./handlers');
 const { createEngine } = require('./auctionEngine');
 const { createInternalEvents } = require('./internalEvents');
+const { createLoginVerifier } = require('./auth');
 
 /* ----------------------------------------------------------------
  * Config from env
@@ -26,9 +29,20 @@ const HOST    = process.env.WS_HOST   || '0.0.0.0';
 const PORT    = Number(process.env.WS_PORT) || 8080;
 const PATH    = process.env.WS_PATH   || '/ws';
 const HB_SEC  = Number(process.env.HEARTBEAT_INTERVAL) || 15;
-// Shared secret alosaurus-backend-go must send in X-Internal-Secret.
-// The route is CLOSED when unset (503); set a value in prod to enable it.
+// Shared secret alosaurus-application-tier sends in X-Internal-Secret
+// and uses to HMAC-sign login tokens. Both /internal/events and local
+// token verification FAIL CLOSED when unset.
 const INTERNAL_SECRET = process.env.INTERNAL_SECRET || '';
+// Optional base URL of alosaurus-application-tier (e.g. http://127.0.0.1:8081).
+// When set, WS login hands token verification directly to GET /api/v1/bidder/me.
+const BACKEND_URL     = (process.env.BACKEND_URL || '').trim();
+const AUTH_TIMEOUT_MS = Math.max(100, Number(process.env.AUTH_TIMEOUT_MS) || 3000);
+
+const verifyLogin = createLoginVerifier({
+  internalSecret: INTERNAL_SECRET,
+  backendUrl: BACKEND_URL,
+  timeoutMs: AUTH_TIMEOUT_MS,
+});
 
 const log = {
   info: (...a) => console.log('[INFO ]', new Date().toISOString(), ...a),
@@ -80,25 +94,47 @@ function unregisterUser(userId, ws) {
 /* ----------------------------------------------------------------
  * Authenticated actions the engine cares about
  *   { "action": "login", "id": <n>,
- *     "payload": { "userId": 3, "token": "..." } }
- * Token validation is intentionally thin here — the Java side is
- * expected to pre-authorise via your API layer; this backend only
- * tracks which user owns which socket.
+ *     "payload": { "token": "<alosaurus-application-tier token>" } }
+ * Login is delegated to alosaurus-application-tier:
+ *   - When BACKEND_URL is set, calls GET {BACKEND_URL}/api/v1/bidder/me.
+ *   - Otherwise, verifies the backend's HMAC-SHA256 token with
+ *     INTERNAL_SECRET.
+ *   - Fails closed (5030) when neither is configured.
+ * If payload.userId is also supplied, it must match the verified token.
  * ---------------------------------------------------------------- */
 async function handleLogin(ws, msg) {
-  const { userId } = msg.payload || {};
-  const uid = Number(userId);
-  if (!userId || !Number.isInteger(uid) || uid <= 0) {
-    safeSend(ws, { action: 'err', id: msg.id, error: { code: 4001, message: 'login.userId must be a positive integer' } });
+  const payload = (msg.payload && typeof msg.payload === 'object' && !Array.isArray(msg.payload))
+    ? msg.payload
+    : {};
+  const token = typeof payload.token === 'string' ? payload.token.trim() : '';
+  if (!token) {
+    safeSend(ws, { action: 'err', id: msg.id ?? null, error: { code: 4010, message: 'login.token required' } });
     return;
   }
+
+  const auth = await verifyLogin(token);
+  if (ws.readyState !== 1) return;
+  if (!auth.ok) {
+    safeSend(ws, { action: 'err', id: msg.id ?? null, error: { code: auth.code, message: auth.message } });
+    return;
+  }
+
+  const uid = auth.userId;
+  if (payload.userId != null) {
+    const claimedUid = parsePosInt(payload.userId);
+    if (!claimedUid || claimedUid !== uid) {
+      safeSend(ws, { action: 'err', id: msg.id ?? null, error: { code: 4003, message: 'token userId mismatch' } });
+      return;
+    }
+  }
+
   // Presence + active check: user must exist and not be deactivated.
   let rows;
   try {
     [rows] = await query('SELECT id, is_active FROM users WHERE id = ?', [uid]);
   } catch (e) {
     log.error(`login query failed for user ${uid}: ${e.message}`);
-    safeSend(ws, { action: 'err', id: msg.id, error: { code: 5000, message: 'login failed' } });
+    safeSend(ws, { action: 'err', id: msg.id ?? null, error: { code: 5000, message: 'login failed' } });
     return;
   }
   // The socket may have closed while the query was in flight; don't
@@ -106,11 +142,11 @@ async function handleLogin(ws, msg) {
   // would never clean it up because it only walks allSockets).
   if (ws.readyState !== 1) return;
   if (rows.length === 0) {
-    safeSend(ws, { action: 'err', id: msg.id, error: { code: 4040, message: 'user not found' } });
+    safeSend(ws, { action: 'err', id: msg.id ?? null, error: { code: 4040, message: 'user not found' } });
     return;
   }
   if (!rows[0].is_active) {
-    safeSend(ws, { action: 'err', id: msg.id, error: { code: 4003, message: 'user deactivated' } });
+    safeSend(ws, { action: 'err', id: msg.id ?? null, error: { code: 4003, message: 'user deactivated' } });
     return;
   }
   // Re-login on the same socket must release the previous identity
@@ -118,12 +154,14 @@ async function handleLogin(ws, msg) {
   if (ws._userId && ws._userId !== uid) unregisterUser(ws._userId, ws);
   registerUser(uid, ws);
   ws._userId = uid;
-  safeSend(ws, { action: 'ok', id: msg.id, data: { loggedIn: uid, heartbeatIntervalSec: HB_SEC } });
+  safeSend(ws, { action: 'ok', id: msg.id ?? null, data: { loggedIn: uid, heartbeatIntervalSec: HB_SEC } });
 }
 
-/** ws.send guard: only write to OPEN sockets. */
+/** ws.send guard: only write to OPEN sockets and swallow send errors. */
 function safeSend(ws, obj) {
-  if (ws.readyState === 1) ws.send(JSON.stringify(obj));
+  if (ws.readyState === 1) {
+    try { ws.send(JSON.stringify(obj)); } catch (_) {}
+  }
 }
 
 /* ----------------------------------------------------------------
@@ -158,7 +196,8 @@ const server = http.createServer((req, res) => {
     handleInternalEvents(req, res)
       .catch((e) => {
         log.error('internal/events handler error', e.message);
-        res.writeHead(500).end();
+        if (!res.headersSent) res.writeHead(500).end();
+        else res.end();
       });
   } else {
     res.writeHead(404).end();
@@ -170,9 +209,12 @@ const wss = new WebSocketServer({
   path: PATH,
   maxPayload: 64 * 1024,         // 64 KiB ceiling per frame
   handleProtocols: (protocols, req) => {
-    // Java client can send a sub-protocol; echo the first one back.
+    // ws v8 passes a Set<string>; echo the first sub-protocol back.
+    if (protocols instanceof Set && protocols.size > 0) {
+      return protocols.values().next().value;
+    }
     return Array.isArray(protocols) && protocols.length > 0
-      ? protocols[0] : null;
+      ? protocols[0] : false;
   },
 });
 
@@ -196,7 +238,7 @@ wss.on('connection', (ws, req) => {
       safeSend(ws, { action: 'err', id: null, error: { code: 4220, message: 'invalid JSON' } });
       return;
     }
-    if (!msg.action) {
+    if (typeof msg.action !== 'string' || !msg.action) {
       safeSend(ws, { action: 'err', id: msg.id ?? null, error: { code: 4221, message: 'missing action' } });
       return;
     }
@@ -218,7 +260,7 @@ wss.on('connection', (ws, req) => {
     try { await dispatch(ws, msg, ctx); }
     catch (e) {
       log.error(`dispatch[${msg.action}]: ${e.message}`);
-      safeSend(ws, { action: 'err', id: msg.id ?? null, error: { code: 5000, message: e.message } });
+      safeSend(ws, { action: 'err', id: msg.id ?? null, error: { code: 5000, message: 'internal server error' } });
     }
   });
 
@@ -249,7 +291,9 @@ const hbTimer = setInterval(() => {
       continue;
     }
     ws.isAlive = false;
-    ws.ping();
+    if (ws.readyState === WebSocket.OPEN) {
+      try { ws.ping(); } catch (_) {}
+    }
   }
 }, HB_SEC * 1000);
 hbTimer.unref();

@@ -34,11 +34,36 @@ const AUCTION = Object.freeze({
  * Helpers
  * ------------------------------------------------------------------ */
 
+const MAX_MONEY = 9999999999.99; // DECIMAL(12,2) ceiling
+
+const cents = (n) => Math.round(Number(n) * 100) / 100;
+
+/**
+ * Parse a positive safe integer id (rejects booleans, floats, arrays,
+ * objects, hex strings).
+ */
+function parsePosInt(v) {
+  if (typeof v === 'number') {
+    return Number.isSafeInteger(v) && v > 0 ? v : null;
+  }
+  if (typeof v === 'string') {
+    const t = v.trim();
+    if (!/^\d+$/.test(t)) return null;
+    const n = Number(t);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
 function ok(ws, id, data) {
-  if (ws.readyState === 1) ws.send(JSON.stringify({ action: 'ok', id, data }));
+  if (ws.readyState === 1) {
+    try { ws.send(JSON.stringify({ action: 'ok', id, data })); } catch (_) {}
+  }
 }
 function err(ws, id, code, message) {
-  if (ws.readyState === 1) ws.send(JSON.stringify({ action: 'err', id, error: { code, message } }));
+  if (ws.readyState === 1) {
+    try { ws.send(JSON.stringify({ action: 'err', id, error: { code, message } })); } catch (_) {}
+  }
 }
 
 /** Fan out a push to every open socket registered under `userId`. */
@@ -47,7 +72,9 @@ function broadcastToUser(userRegistry, userId, action, data) {
   if (!sockets) return;
   const msg = JSON.stringify({ action: 'push', data: { [action]: data } });
   for (const ws of sockets) {
-    if (ws.readyState === 1) ws.send(msg);
+    if (ws.readyState === 1) {
+      try { ws.send(msg); } catch (_) {}
+    }
   }
 }
 
@@ -55,17 +82,20 @@ function broadcastToUser(userRegistry, userId, action, data) {
  * Core: place a bid with row-level lock + escrow hold
  * ------------------------------------------------------------------ */
 async function placeBid(ws, id, payload, ctx) {
-  const { auctionId, amount } = payload;
+  const auctionId = parsePosInt(payload.auctionId);
+  const { amount } = payload;
   // The bidder is always the logged-in identity on this socket
   // (ctx.actorId, set by handleLogin); a client-supplied bidderId
   // would let one socket debit another user's wallet.
-  const bidderId = ctx && ctx.actorId;
+  const bidderId = parsePosInt(ctx && ctx.actorId);
 
-  // Amount is money: coerce to a finite number and round to cents so
-  // the DECIMAL(12,2) column never sees float drift.
-  const amt = Math.round(Number(amount) * 100) / 100;
-  if (!auctionId || !bidderId || !Number.isFinite(amt) || !(amt > 0)) {
-    return err(ws, id, 4000, 'login required; auctionId and finite amount > 0');
+  // Amount is money: accept only number/string, coerce to a finite
+  // number, round to cents, and enforce DECIMAL(12,2) ceiling so the
+  // column never sees float drift or out-of-range errors.
+  const validAmtType = typeof amount === 'number' || typeof amount === 'string';
+  const amt = validAmtType ? cents(amount) : NaN;
+  if (!auctionId || !bidderId || !Number.isFinite(amt) || !(amt > 0) || amt > MAX_MONEY) {
+    return err(ws, id, 4000, 'login required; valid auctionId and finite amount in (0, 9999999999.99]');
   }
 
   let result;
@@ -107,16 +137,16 @@ async function placeBid(ws, id, payload, ctx) {
     //    (e.g. 1.10 + 0.20 = 1.3000000000000003) can't reject a
     //    valid bid.
     const hasWinner = auction.highest_bidder != null;
-    const current = Math.round(Number(auction.current_bid) * 100) / 100;
-    const inc = Math.round(Number(item.min_increment) * 100) / 100;
-    const minNext = Math.round((hasWinner ? current + inc : Number(item.starting_bid)) * 100) / 100;
+    const current = cents(auction.current_bid);
+    const inc = cents(item.min_increment);
+    const minNext = cents(hasWinner ? current + inc : Number(item.starting_bid));
     if (amt < minNext)
       return void (result = { err: 4001, msg: `Bid must be >= ${minNext.toFixed(2)}` });
 
     // 3b. Reserve price (hidden floor): reject bids below it so the
     //    lot cannot settle below the seller's minimum. The response
     //    deliberately does NOT disclose the reserve amount.
-    if (item.reserve_price != null && amt < Number(item.reserve_price))
+    if (item.reserve_price != null && amt < cents(item.reserve_price))
       return void (result = { err: 4005, msg: 'Bid rejected' });
 
     // 4. Verify bidder is not the seller.
@@ -131,8 +161,8 @@ async function placeBid(ws, id, payload, ctx) {
         WHERE auction_id = ? AND buyer_id = ? AND status = 0`,
       [auctionId, bidderId]
     );
-    const existingHold = ePre.length > 0 ? Number(ePre[0].amount) : 0;
-    const walletNeeded = Math.max(0, amt - existingHold);
+    const existingHold = ePre.length > 0 ? cents(ePre[0].amount) : 0;
+    const walletNeeded = Math.max(0, cents(amt - existingHold));
 
     const [uRows] = await c.query(
       'SELECT wallet_balance FROM users WHERE id = ? FOR UPDATE',
@@ -140,7 +170,7 @@ async function placeBid(ws, id, payload, ctx) {
     );
     const user = uRows[0];
     if (!user) return void (result = { err: 4042, msg: 'Bidder not found' });
-    if (Number(user.wallet_balance) < walletNeeded)
+    if (cents(user.wallet_balance) < walletNeeded)
       return void (result = { err: 4004, msg: 'Insufficient wallet balance' });
 
     // 6. Anti-snipe: if we're inside the snipe window, extend the
@@ -175,7 +205,7 @@ async function placeBid(ws, id, payload, ctx) {
     );
 
     // 9. Open / update the escrow hold for this bidder.
-    if (existingHold === 0) {
+    if (ePre.length === 0) {
       eIns = await c.query(
         `INSERT INTO escrow_accounts (auction_id, buyer_id, seller_id, amount, status)
          VALUES (?, ?, ?, ?, 0)`,
@@ -193,7 +223,7 @@ async function placeBid(ws, id, payload, ctx) {
       );
     } else if (amt > existingHold) {
       // Existing hold: top up only the delta.
-      const delta = amt - existingHold;
+      const delta = cents(amt - existingHold);
       await c.query(
         `UPDATE users SET wallet_balance = wallet_balance - ? WHERE id = ?`,
         [delta, bidderId]
@@ -234,7 +264,7 @@ async function placeBid(ws, id, payload, ctx) {
       amount: amt,
       highestBidderId: Number(bidderId),
       extendedUntil: extendedUntil,
-      escrowId: existingHold > 0
+      escrowId: ePre.length > 0
         ? Number(ePre[0].id ?? 0) || undefined
         : (eIns ? eIns[0].insertId : null),
     };
@@ -255,10 +285,10 @@ async function handlePing(ws, id) {
 }
 
 async function handleWatch(ws, id, payload, ctx) {
-  const { auctionId } = payload;
-  const userId = ctx && ctx.actorId;
+  const auctionId = parsePosInt(payload.auctionId);
+  const userId = parsePosInt(ctx && ctx.actorId);
   if (!userId) return err(ws, id, 4000, 'login required');
-  if (!auctionId) return err(ws, id, 4000, 'auctionId required');
+  if (!auctionId) return err(ws, id, 4000, 'valid auctionId required');
   await query(
     `INSERT IGNORE INTO auction_watchers (user_id, auction_id) VALUES (?, ?)`,
     [userId, auctionId]
@@ -267,10 +297,10 @@ async function handleWatch(ws, id, payload, ctx) {
 }
 
 async function handleUnwatch(ws, id, payload, ctx) {
-  const { auctionId } = payload;
-  const userId = ctx && ctx.actorId;
+  const auctionId = parsePosInt(payload.auctionId);
+  const userId = parsePosInt(ctx && ctx.actorId);
   if (!userId) return err(ws, id, 4000, 'login required');
-  if (!auctionId) return err(ws, id, 4000, 'auctionId required');
+  if (!auctionId) return err(ws, id, 4000, 'valid auctionId required');
   await query(
     `DELETE FROM auction_watchers WHERE user_id = ? AND auction_id = ?`,
     [userId, auctionId]
@@ -279,8 +309,8 @@ async function handleUnwatch(ws, id, payload, ctx) {
 }
 
 async function handleBids(ws, id, payload, ctx) {
-  const { auctionId } = payload;
-  if (!auctionId) return err(ws, id, 4000, 'auctionId required');
+  const auctionId = parsePosInt(payload.auctionId);
+  if (!auctionId) return err(ws, id, 4000, 'valid auctionId required');
   const [rows] = await query(
     `SELECT b.id, b.amount, b.status, b.created_at, u.username AS bidder_name
        FROM bids b JOIN users u ON u.id = b.bidder_id
@@ -292,8 +322,8 @@ async function handleBids(ws, id, payload, ctx) {
 }
 
 async function handleItem(ws, id, payload, ctx) {
-  const { itemId } = payload;
-  if (!itemId) return err(ws, id, 4000, 'itemId required');
+  const itemId = parsePosInt(payload.itemId);
+  if (!itemId) return err(ws, id, 4000, 'valid itemId required');
   // Select item columns explicitly (not i.*) so the hidden
   // reserve_price floor never reaches the client.
   const [iRows] = await query(
@@ -336,68 +366,82 @@ async function handleListAuctions(ws, id, payload, ctx) {
 }
 
 async function handleEscrowStatus(ws, id, payload, ctx) {
-  const { auctionId } = payload;
-  const userId = ctx && ctx.actorId;
-  if (!auctionId) return err(ws, id, 4000, 'auctionId required');
+  const auctionId = parsePosInt(payload.auctionId);
+  const userId = parsePosInt(ctx && ctx.actorId);
+  if (!auctionId) return err(ws, id, 4000, 'valid auctionId required');
   if (!userId) return err(ws, id, 4000, 'login required');
-  // A user may inspect escrow state only for lots they participate in
-  // (as bidder or as the lot's seller); admin may inspect any lot.
-  // The identity is the socket's logged-in user, not client-supplied.
-  let allowed = false;
-  {
-    const [me] = await query('SELECT role FROM users WHERE id = ?', [userId]);
-    if (me[0] && me[0].role === 'admin') {
-      allowed = true;
-    } else {
-      const [rows] = await query(
-        `SELECT 1 FROM users u
-          WHERE u.id = ? AND (
-            u.id = (SELECT seller_id FROM auctions WHERE id = ?)
-            OR EXISTS (SELECT 1 FROM escrow_accounts
-                        WHERE auction_id = ? AND buyer_id = u.id)
-          ) LIMIT 1`,
-        [userId, auctionId, auctionId]
-      );
-      allowed = rows.length > 0;
+  // Admins and the lot's seller may inspect all active escrows on the
+  // lot; buyers may inspect ONLY their own escrow row.
+  const [me] = await query('SELECT role FROM users WHERE id = ?', [userId]);
+  const isAdmin = !!(me[0] && me[0].role === 'admin');
+  let canSeeAll = isAdmin;
+  if (!canSeeAll) {
+    const [aRows] = await query('SELECT seller_id FROM auctions WHERE id = ?', [auctionId]);
+    if (aRows[0] && Number(aRows[0].seller_id) === userId) {
+      canSeeAll = true;
     }
   }
-  if (!allowed) return err(ws, id, 4003, 'Not authorized to inspect this escrow');
+  if (canSeeAll) {
+    const [escrows] = await query(
+      `SELECT e.id, e.auction_id, e.buyer_id, e.seller_id, e.amount, e.status,
+              e.locked_at, e.released_at,
+              u.username AS buyer_name, s.username AS seller_name
+         FROM escrow_accounts e
+         JOIN users u ON u.id = e.buyer_id
+         JOIN users s ON s.id = e.seller_id
+        WHERE e.auction_id = ? AND e.status = 0`,
+      [auctionId]
+    );
+    return ok(ws, id, { escrows });
+  }
+  const [participated] = await query(
+    `SELECT 1 FROM escrow_accounts WHERE auction_id = ? AND buyer_id = ? LIMIT 1`,
+    [auctionId, userId]
+  );
+  if (participated.length === 0) {
+    return err(ws, id, 4003, 'Not authorized to inspect this escrow');
+  }
   const [escrows] = await query(
-    `SELECT e.*, u.username AS buyer_name, s.username AS seller_name
+    `SELECT e.id, e.auction_id, e.buyer_id, e.seller_id, e.amount, e.status,
+            e.locked_at, e.released_at,
+            u.username AS buyer_name, s.username AS seller_name
        FROM escrow_accounts e
        JOIN users u ON u.id = e.buyer_id
        JOIN users s ON s.id = e.seller_id
-      WHERE e.auction_id = ? AND e.status = 0`,
-    [auctionId]
+      WHERE e.auction_id = ? AND e.status = 0 AND e.buyer_id = ?`,
+    [auctionId, userId]
   );
   ok(ws, id, { escrows });
 }
 
 async function handleNotifyRead(ws, id, payload, ctx) {
-  const userId = ctx && ctx.actorId;
+  const userId = parsePosInt(ctx && ctx.actorId);
   if (!userId) return err(ws, id, 4000, 'login required');
-  let { notifIds } = payload || {};
-  if (notifIds != null) {
-    // Cap the batch and keep only numeric ids so the IN-list can't
-    // be weaponised with a huge or malformed array.
-    const clean = Array.isArray(notifIds)
-      ? notifIds.map(Number).filter((n) => Number.isInteger(n) && n > 0)
-      : [];
-    notifIds = clean.slice(0, 100);
-  }
-  if (notifIds && notifIds.length > 0) {
-    const placeholders = notifIds.map(() => '?').join(',');
-    await query(
-      `UPDATE notifications SET is_read = 1 WHERE user_id = ? AND id IN (${placeholders})`,
-      [userId, ...notifIds]
-    );
-  } else {
+  const rawIds = payload.notifIds;
+  if (rawIds == null) {
     await query(
       `UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0`,
       [userId]
     );
+    return ok(ws, id, { read: true });
   }
-  ok(ws, id, { read: true });
+  // When notifIds is provided, never fall through to marking all read.
+  if (!Array.isArray(rawIds)) {
+    return err(ws, id, 4000, 'notifIds must be an array of positive integers');
+  }
+  if (rawIds.length === 0) {
+    return ok(ws, id, { read: true, count: 0 });
+  }
+  const clean = rawIds.slice(0, 100).map(parsePosInt).filter((n) => n !== null);
+  if (clean.length === 0) {
+    return err(ws, id, 4000, 'notifIds must contain positive integers');
+  }
+  const placeholders = clean.map(() => '?').join(',');
+  await query(
+    `UPDATE notifications SET is_read = 1 WHERE user_id = ? AND id IN (${placeholders})`,
+    [userId, ...clean]
+  );
+  ok(ws, id, { read: true, count: clean.length });
 }
 
 /* ------------------------------------------------------------------
@@ -431,14 +475,18 @@ async function dispatch(ws, msg, ctx) {
     return err(ws, msg.id ?? null, 4040, `Unknown action: ${msg.action}`);
   }
   const handler = ROUTES[msg.action];
+  const payload = (msg.payload && typeof msg.payload === 'object' && !Array.isArray(msg.payload))
+    ? msg.payload
+    : {};
   try {
-    await handler(ws, msg.id ?? null, msg.payload || {}, ctx);
+    await handler(ws, msg.id ?? null, payload, ctx);
   } catch (e) {
-    // FK / deadlock errors -> surface as 5000 but do NOT crash the loop.
+    // FK / deadlock errors -> surface generic code/message without leaking DB internals.
     const code = e.errno === 1213 ? 5001 : 5000; // 1213 = ER_LOCK_DEADLOCK
-    err(ws, msg.id ?? null, code, e.message);
+    const message = e.errno === 1213 ? 'lock conflict, please retry' : 'internal server error';
+    err(ws, msg.id ?? null, code, message);
     ctx.log && ctx.log.warn(`dispatch[${msg.action}]`, e.message);
   }
 }
 
-module.exports = { dispatch, placeBid, broadcastToUser, AUCTION };
+module.exports = { dispatch, placeBid, broadcastToUser, parsePosInt, AUCTION };
