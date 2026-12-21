@@ -3,7 +3,7 @@
  *
  * Two interchangeable drivers, picked at module load via DB_DRIVER:
  *
- *   DB_DRIVER=mysql2   (default) — production: MySQL/MariaDB pool,
+ *   DB_DRIVER=mysql2   (default) — production: MySQL/MariaDB pool.
  *   DB_DRIVER=sqlite         — local dev / tests: built-in node:sqlite
  *                               (Node 22.5+), zero extra npm packages.
  *
@@ -13,11 +13,15 @@
  *   tx(fn)                  -> BEGIN / commit / rollback wrapper
  *
  * The SQLite driver is a thin shim that normalises MySQL-dialect SQL
- * into SQLite (see SQLiteClient._translate below), so the exact same
- * handler/engine code runs against either backend. FOR UPDATE is a
- * no-op under SQLite because its write path is already serialised by
- * the single-writer model; row-level locking semantics are only
- * meaningful on the MySQL driver.
+ * into SQLite (see _translate below), so the exact same handler/engine
+ * code runs against either backend. FOR UPDATE is a no-op under
+ * SQLite because its write path is already serialised by the
+ * single-writer model; row-level locking semantics only matter on the
+ * MySQL driver.
+ *
+ * SQLite tx() serialises all transactions through a promise queue so
+ * concurrent tx() calls (two placeBid, placeBid + engine tick) can
+ * never interleave on the shared single connection.
  *
  * The MySQL pool is sized for the 45–75 MB RAM target: 4 connections
  * by default. Bump DB_POOL_SIZE if bid concurrency demands it.
@@ -29,6 +33,50 @@ const driver = (process.env.DB_DRIVER || 'mysql2').toLowerCase();
 /* ------------------------------------------------------------------
  * SQLite driver (node:sqlite, no dependencies)
  * ------------------------------------------------------------------ */
+
+/**
+ * Rewrite MySQL-dialect SQL into SQLite-compatible SQL:
+ *   FOR UPDATE / INSERT IGNORE / IFNULL / NOW() / CURRENT_TIMESTAMP(3)
+ *   / TIMESTAMP(3) / ENUM(...) / DECIMAL(p,s) / TINYINT / UNSIGNED /
+ *   ON UPDATE CURRENT_TIMESTAMP / ENGINE= / CHARACTER SET / COLLATE /
+ *   KEY + UNIQUE KEY inline index clauses / trailing-keyword PK
+ *   dedup for AUTOINCREMENT
+ *
+ * Used both for ad-hoc queries (handlers/engine) and for translating
+ * DDL when applying schema.sql via the test fixture.
+ */
+function translateMySQLToSQLite(sql) {
+  // Strip inline `-- ...` comments that SQLite cannot parse.
+  let s = String(sql).replace(/--[^\n]*/g, '');
+  s = s.replace(/\s+FOR\s+UPDATE/gi, '');
+  s = s.replace(/INSERT\s+IGNORE\s+INTO/gi, 'INSERT OR IGNORE INTO');
+  s = s.replace(/IFNULL\s*\(/gi, 'COALESCE(');
+  s = s.replace(/CURRENT_TIMESTAMP\(3\)/gi, 'CURRENT_TIMESTAMP');
+  s = s.replace(/\bNOW\(\)\s*\+\s*INTERVAL\s+\d+\s+SECOND/gi, "DATETIME('now', '+30 seconds')");
+  s = s.replace(/\bNOW\(\)/gi, "DATETIME('now')");
+  s = s.replace(/\s*\+\s*INTERVAL\s+\d+\s+SECOND\s*/g, '');
+  s = s.replace(/TIMESTAMP\(3\)/gi, 'TIMESTAMP');
+  s = s.replace(/\bENUM\s*\(([^)]*)\)/gi, 'TEXT');
+  s = s.replace(/\bDECIMAL\s*\(\s*\d+\s*,\s*\d+\s*\)/gi, 'REAL');
+  s = s.replace(/\bTINYINT\s*\(\s*\d+\s*\)/gi, 'INTEGER');
+  s = s.replace(/\bTINYINT\b/gi, 'INTEGER');
+  s = s.replace(/\bINT\s+UNSIGNED/gi, 'INTEGER');
+  s = s.replace(/\bBIGINT\s+UNSIGNED/gi, 'INTEGER');
+  s = s.replace(/\bUNSIGNED\b/g, '');
+  s = s.replace(/ON\s+UPDATE\s+CURRENT_TIMESTAMP/gi, '');
+  s = s.replace(/\bAUTO_INCREMENT/gi, 'AUTOINCREMENT');
+  s = s.replace(/(id\s+)INTEGER\s+NOT\s+NULL\s+AUTOINCREMENT/gi, '$1INTEGER PRIMARY KEY AUTOINCREMENT');
+  s = s.replace(/,\s*PRIMARY KEY\s*\(\s*\w+\s*\)/g, '');
+  s = s.replace(/ENGINE\s*=\s*\w+/gi, '');
+  s = s.replace(/CHARACTER\s+SET\s+\w+/gi, '');
+  s = s.replace(/\bCOLLATE\s+\w+/gi, '');
+  s = s.replace(/CONSTRAINT\s+\w+\s+UNIQUE\s+KEY\s*\(([^)]*)\)/gi, 'UNIQUE ($1)');
+  s = s.replace(/\bUNIQUE\s+KEY\s+\w+\s*\(([^)]*)\)/gi, 'UNIQUE ($1)');
+  s = s.replace(/^\s*KEY\s+\w+\s*\(.*?\)\s*,?\s*$/gm, '');
+  s = s.replace(/,\s*\)/g, ')');
+  return s;
+}
+
 class SQLiteClient {
   constructor(file = ':memory:') {
     const { DatabaseSync } = require('node:sqlite');
@@ -44,7 +92,7 @@ class SQLiteClient {
   /** Normalise a single query. Mirrors the pool.query() shape. */
   async query(sql, params = []) {
     const p = params || [];
-    const t = this._translate(sql);
+    const t = translateMySQLToSQLite(sql);
     if (/^\s*(SELECT|PRAGMA)/i.test(t)) {
       const rows = this.db.prepare(t).all(...p);
       return [rows, []];
@@ -57,62 +105,37 @@ class SQLiteClient {
     ];
   }
 
-  exec(sql) { this.db.exec(this._translate(sql)); return this; }
+  exec(sql) { this.db.exec(translateMySQLToSQLite(sql)); return this; }
   close() { try { this.db.close(); } catch (_) {} }
-
-  /**
-   * Strip / rewrite MySQL-dialect clauses that SQLite rejects:
-   *   " ... FOR UPDATE"                   -> dropped (single writer)
-   *   " INSERT IGNORE INTO"               -> " INSERT OR IGNORE INTO"
-   *   " IFNULL(x, y)"                      -> " COALESCE(x, y)"
-   *   " NOW()"                             -> " CURRENT_TIMESTAMP"
-   *   " CURRENT_TIMESTAMP(3)"              -> " CURRENT_TIMESTAMP"
-   *   " TIMESTAMP(3)" columns              -> " TIMESTAMP"
-   *   " ENUM('a','b')"                     -> " TEXT CHECK (col IN ('a','b'))"
-   *   " DECIMAL(p,s)"                       -> " REAL" (no DECIMAL in SQLite)
-   *   " TINYINT(1)" / " TINYINT"          -> " INTEGER"
-   *   " INT UNSIGNED"                       -> " INTEGER"
-   *   " ON UPDATE CURRENT_TIMESTAMP"       -> dropped
-   *   " ENGINE=InnoDB" / " CHARACTER SET"  -> dropped
-   *   FK CONSTRAINT clauses                -> kept (valid in SQLite)
-   */
-  _translate(sql) {
-    let s = String(sql);
-    s = s.replace(/\s+FOR\s+UPDATE/gi, '');
-    s = s.replace(/INSERT\s+IGNORE\s+INTO/gi, 'INSERT OR IGNORE INTO');
-    s = s.replace(/IFNULL\s*\(/gi, 'COALESCE(');
-    s = s.replace(/CURRENT_TIMESTAMP\(3\)/gi, 'CURRENT_TIMESTAMP');
-    s = s.replace(/\bNOW\(\)/gi, 'CURRENT_TIMESTAMP');
-    s = s.replace(/TIMESTAMP\(3\)/gi, 'TIMESTAMP');
-    s = s.replace(/\bENUM\s*\(([^)]*)\)/gi, (_, vals) => `TEXT CHECK (col IN (${vals}))`);
-    s = s.replace(/\bDECIMAL\s*\(\s*\d+\s*,\s*\d+\s*\)/gi, 'REAL');
-    s = s.replace(/\bTINYINT\s*\(\s*\d+\s*\)/gi, 'INTEGER');
-    s = s.replace(/\bINT\s+UNSIGNED/gi, 'INTEGER');
-    s = s.replace(/\bUNSIGNED\b/g, '');
-    s = s.replace(/ON\s+UPDATE\s+CURRENT_TIMESTAMP/gi, '');
-    s = s.replace(/ENGINE\s*=\s*\w+/gi, '');
-    s = s.replace(/CHARACTER\s+SET\s+\w+/gi, '');
-    s = s.replace(/\bCOLLATE\s+\w+/gi, '');
-    return s;
-  }
 }
 
 /**
- * Transaction helper. Works for any {query, exec} object that
- * supports BEGIN/COMMIT/ROLLBACK as plain SQL (SQLite) — the
- * MySQL path below uses the native pool transaction API instead.
+ * Async mutex: serialises tx() on the shared SQLite connection so
+ * two concurrent transactions can never interleave BEGIN/COMMIT.
  */
 function makeTx(connFactory) {
+  let chain = Promise.resolve();
   return async function tx(fn) {
-    const conn = connFactory();
-    try {
+    const run = async () => {
+      const conn = connFactory();
       await conn.exec('BEGIN');
-      const result = await fn(conn);
-      await conn.exec('COMMIT');
-      return result;
-    } catch (err) {
-      try { await conn.exec('ROLLBACK'); } catch (_) { /* conn dead */ }
-      throw err;
+      try {
+        const result = await fn(conn);
+        await conn.exec('COMMIT');
+        return result;
+      } catch (err) {
+        try { await conn.exec('ROLLBACK'); } catch (_) { /* conn dead */ }
+        throw err;
+      }
+    };
+    const prev = chain;
+    let myRelease;
+    chain = new Promise((r) => { myRelease = r; });
+    await prev;
+    try {
+      return await run();
+    } finally {
+      myRelease();
     }
   };
 }
@@ -122,58 +145,12 @@ function makeTx(connFactory) {
  * ------------------------------------------------------------------ */
 let pool, query, tx, close;
 
-    if (driver === 'sqlite') {
+if (driver === 'sqlite') {
   const file = process.env.DB_FILE || ':memory:';
   const cli = new SQLiteClient(file);
   pool  = cli;
-  // query(): translate once, then bind.
-  // node:sqlite prepare() is cheap; caching not needed at this scale.
-  query = async (sql, params = []) => {
-    const t = cli._translate(sql);
-    if (/^\s*(SELECT|PRAGMA)/i.test(t)) {
-      const stmt = cli.db.prepare(t);
-      const p = params || [];
-      return [stmt.all(...p), []];
-    }
-    const stmt = cli.db.prepare(t);
-    const res = stmt.run(...(params || []));
-    return [
-      { insertId: Number(res.lastInsertRowid) || 0,
-        affectedRows: Number(res.changes) || 0 },
-      [],
-    ];
-  };
-  // conn: used by tx() — same translate + bind, dedicated to one tx
-  const conn = {
-    query: async (sql, params = []) => {
-      const t = cli._translate(sql);
-      if (/^\s*(SELECT|PRAGMA)/i.test(t)) {
-        const stmt = cli.db.prepare(t);
-        return [stmt.all(...(params || [])), []];
-      }
-      const stmt = cli.db.prepare(t);
-      const res = stmt.run(...(params || []));
-      return [
-        { insertId: Number(res.lastInsertRowid) || 0,
-          affectedRows: Number(res.changes) || 0 },
-        [],
-      ];
-    },
-    exec: (sql) => { cli.db.exec(cli._translate(sql)); return conn; },
-  };
-  // tx(): BEGIN / COMMIT / ROLLBACK on the shared connection.
-  // SQLite's single-writer model means this is safe — no concurrent writes.
-  tx = async function tx(fn) {
-    await conn.exec('BEGIN');
-    try {
-      const result = await fn(conn);
-      await conn.exec('COMMIT');
-      return result;
-    } catch (err) {
-      try { await conn.exec('ROLLBACK'); } catch (_) {}
-      throw err;
-    }
-  };
+  query = cli.query.bind(cli);
+  tx    = cli.tx;
   close = async () => cli.close();
 } else {
   const mysql = require('mysql2/promise');
@@ -211,4 +188,8 @@ let pool, query, tx, close;
   };
 }
 
-module.exports = { pool, query, tx, close, _driver: driver };
+module.exports = {
+  pool, query, tx, close,
+  _driver: driver,
+  translateMySQLToSQLite, // exported for the test fixture
+};

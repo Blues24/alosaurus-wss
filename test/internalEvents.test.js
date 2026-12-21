@@ -1,0 +1,155 @@
+/**
+ * test/internalEvents.test.js — focused tests for src/internalEvents.js.
+ * No DB, no WebSocket server: a fake userRegistry + fake sockets.
+ *
+ *   node --test test/internalEvents.test.js
+ */
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert');
+const { createInternalEvents, targetsFor } = require('../src/internalEvents');
+
+function fakeSocket() {
+  const sent = [];
+  return {
+    readyState: 1, // OPEN
+    send: (msg) => sent.push(JSON.parse(msg)),
+    _sent: sent,
+  };
+}
+
+function registry() {
+  const m = new Map();
+  return {
+    m,
+    add(uid, ws) {
+      let s = m.get(uid);
+      if (!s) { s = new Set(); m.set(uid, s); }
+      s.add(ws);
+    },
+  };
+}
+
+// Build a fake (req, res) pair. The handler's readBody() does:
+//   req.on('data', fn); req.on('end', fn)
+// so we deliver the body synchronously in that order.
+function fakeRequest({ method = 'POST', secret, bodyStr = '{}' }) {
+  const req = {
+    method,
+    headers: {},
+    on(ev, fn) {
+      if (ev === 'data') fn(bodyStr);
+      if (ev === 'end') fn();
+      return req;
+    },
+  };
+  if (secret !== undefined) req.headers['x-internal-secret'] = secret;
+  const res = {
+    _code: null,
+    _body: null,
+    writeHead(c, h) { this._code = c; if (h) this._headers = h; return this; },
+    end(b) { this._body = b; },
+  };
+  return { req, res };
+}
+
+async function post(handler, { method, secret, body, bodyStr: explicitBodyStr, headers } = {}) {
+  const payload = explicitBodyStr !== undefined
+    ? explicitBodyStr
+    : (body !== undefined ? JSON.stringify(body) : '{}');
+  const { req, res } = fakeRequest({ method, secret, bodyStr: payload, headers });
+  await handler(req, res);
+  return res;
+}
+
+test('targetsFor maps bid.placed to bidder + previous winner', () => {
+  const ids = targetsFor('bid.placed', { sesi_id: 1, bidder_id: 5, previous_winner: 9, amount: 100 });
+  assert.deepStrictEqual(ids.sort((a, b) => a - b), [5, 9]);
+});
+
+test('targetsFor maps auction.settled to winner only', () => {
+  assert.deepStrictEqual(targetsFor('auction.settled', { sesi_id: 1, winner_id: 7, no_winner: false }), [7]);
+});
+
+test('targetsFor falls back to room-level when no winner', () => {
+  assert.deepStrictEqual(targetsFor('auction.ended', { sesi_id: 2, winner_id: null, reason: 'dibatalkan-no-winner' }), []);
+});
+
+test('unknown event resolves to room-level', () => {
+  assert.deepStrictEqual(targetsFor('some.future.event', {}), []);
+});
+
+test('rejects bad secret', async () => {
+  const reg = registry();
+  const handler = createInternalEvents({ userRegistry: reg.m, log: { warn: () => {}, info: () => {} }, internalSecret: 's3cret' });
+  const res = await post(handler, { secret: 'wrong', body: { event: 'bid.placed', data: { bidder_id: 1 } } });
+  assert.strictEqual(res._code, 401);
+});
+
+test('accepts correct secret and pushes to targeted sockets only', async () => {
+  const reg = registry();
+  const ws5 = fakeSocket();
+  const ws9 = fakeSocket();
+  const ws42 = fakeSocket(); // not a target, must NOT receive
+  reg.add(5, ws5);
+  reg.add(9, ws9);
+  reg.add(42, ws42);
+
+  const handler = createInternalEvents({ userRegistry: reg.m, log: { warn: () => {}, info: () => {} }, internalSecret: 's3cret' });
+  const res = await post(handler, {
+    secret: 's3cret',
+    body: { version: 1, event: 'bid.placed', source: 'alosaurus-backend-go', data: { sesi_id: 1, bidder_id: 5, previous_winner: 9, amount: 250000 } },
+  });
+  assert.strictEqual(res._code, 202);
+  const out = JSON.parse(res._body);
+  assert.strictEqual(out.accepted, true);
+  assert.strictEqual(out.delivered, 2);
+
+  const frame = ws5._sent[0];
+  assert.strictEqual(frame.action, 'push');
+  assert.ok(frame.data['bid.placed']);
+  assert.strictEqual(frame.data['bid.placed'].bidder_id, 5);
+  assert.strictEqual(ws9._sent.length, 1);
+  assert.strictEqual(ws42._sent.length, 0);
+});
+
+test('room-level event fans out to every authenticated socket', async () => {
+  const reg = registry();
+  const a = fakeSocket();
+  const b = fakeSocket();
+  reg.add(1, a);
+  reg.add(2, b);
+
+  const handler = createInternalEvents({ userRegistry: reg.m, log: { warn: () => {}, info: () => {} }, internalSecret: 's3cret' });
+  const res = await post(handler, { secret: 's3cret', body: { event: 'auction.ended', data: { sesi_id: 3, winner_id: null, reason: 'dibatalkan-no-winner' } } });
+  assert.strictEqual(res._code, 202);
+  assert.strictEqual(JSON.parse(res._body).delivered, 2);
+  assert.strictEqual(a._sent.length, 1);
+  assert.strictEqual(b._sent.length, 1);
+});
+
+test('unknown event name never fans out to room', async () => {
+  const reg = registry();
+  const a = fakeSocket();
+  reg.add(1, a);
+  const handler = createInternalEvents({ userRegistry: reg.m, log: { warn: () => {}, info: () => {} }, internalSecret: 's3cret' });
+  const res = await post(handler, { secret: 's3cret', body: { event: 'some.future.event', data: {} } });
+  assert.strictEqual(res._code, 202);
+  assert.strictEqual(JSON.parse(res._body).delivered, 0);
+  assert.strictEqual(a._sent.length, 0);
+});
+
+test('missing INTERNAL_SECRET closes the route (503)', async () => {
+  const reg = registry();
+  const handler = createInternalEvents({ userRegistry: reg.m, log: { warn: () => {}, info: () => {} }, internalSecret: '' });
+  const res = await post(handler, { body: { event: 'bid.placed', data: { bidder_id: 1 } } });
+  assert.strictEqual(res._code, 503);
+});
+
+test('non-POST is 405', async () => {
+  const reg = registry();
+  const handler = createInternalEvents({ userRegistry: reg.m, log: { warn: () => {}, info: () => {} }, internalSecret: 's3cret' });
+  const res = await post(handler, { method: 'GET' });
+  assert.strictEqual(res._code, 405);
+});

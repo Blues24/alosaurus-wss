@@ -56,8 +56,11 @@ function broadcastToUser(userRegistry, userId, action, data) {
 async function placeBid(ws, id, payload, ctx) {
   const { auctionId, bidderId, amount } = payload;
 
-  if (!auctionId || !bidderId || amount == null || !(amount > 0)) {
-    return err(ws, id, 4000, 'auctionId, bidderId, and amount > 0 required');
+  // Amount is money: coerce to a finite number and round to cents so
+  // the DECIMAL(12,2) column never sees float drift.
+  const amt = Math.round(Number(amount) * 100) / 100;
+  if (!auctionId || !bidderId || !Number.isFinite(amt) || !(amt > 0)) {
+    return err(ws, id, 4000, 'auctionId, bidderId, and finite amount > 0 required');
   }
 
   let result;
@@ -69,35 +72,58 @@ async function placeBid(ws, id, payload, ctx) {
     );
     const auction = aRows[0];
     if (!auction) return void (result = { err: 4040, msg: 'Auction not found' });
-    if (auction.status !== AUCTION.ACTIVE)
-      return void (result = { err: 4090, msg: `Auction is not active (status ${auction.status})` });
+    // SNIPE_HOLD is still live (engine is just holding the clock);
+    // both ACTIVE and SNIPE_HOLD accept bids.
+    if (auction.status !== AUCTION.ACTIVE && auction.status !== AUCTION.SNIPE_HOLD)
+      return void (result = { err: 4090, msg: `Auction is not live (status ${auction.status})` });
 
-    // 2. Fetch item rules (increment, anti-snipe window).
+    // 2. Fetch item rules (increment, anti-snipe window, reserve).
     const [iRows] = await c.query(
-      'SELECT starting_bid, min_increment, anti_snipe_win FROM items WHERE id = ?',
+      'SELECT starting_bid, min_increment, anti_snipe_win, reserve_price FROM items WHERE id = ?',
       [auction.item_id]
     );
     const item = iRows[0];
     if (!item) return void (result = { err: 4041, msg: 'Item not found' });
 
     // 3. Validate amount against current bid + increment.
+    //    First bid (no winner yet) may open at exactly starting_bid;
+    //    later bids must exceed the current bid by at least the
+    //    increment.
+    const hasWinner = auction.highest_bidder != null;
     const current = Number(auction.current_bid);
-    const minNext = Math.max(current + Number(item.min_increment), Number(item.starting_bid));
-    if (Number(amount) < minNext)
+    const minNext = hasWinner
+      ? current + Number(item.min_increment)
+      : Number(item.starting_bid);
+    if (amt < minNext)
       return void (result = { err: 4001, msg: `Bid must be >= ${minNext.toFixed(2)}` });
+
+    // 3b. Reserve price (hidden floor): reject bids below it so the
+    //    lot cannot settle below the seller's minimum.
+    if (item.reserve_price != null && amt < Number(item.reserve_price))
+      return void (result = { err: 4005, msg: 'Bid below reserve price' });
 
     // 4. Verify bidder is not the seller.
     if (Number(bidderId) === Number(auction.seller_id))
       return void (result = { err: 4003, msg: 'Seller cannot bid on own lot' });
 
-    // 5. Ensure bidder wallet covers the amount (escrow pre-check).
+    // 5. Wallet pre-check. If the bidder already holds an escrow on
+    //    this auction, only the top-up delta must come out of the
+    //    wallet; the already-held portion is not re-charged.
+    const [ePre] = await c.query(
+      `SELECT id, amount FROM escrow_accounts
+        WHERE auction_id = ? AND buyer_id = ? AND status = 0`,
+      [auctionId, bidderId]
+    );
+    const existingHold = ePre.length > 0 ? Number(ePre[0].amount) : 0;
+    const walletNeeded = Math.max(0, amt - existingHold);
+
     const [uRows] = await c.query(
       'SELECT wallet_balance FROM users WHERE id = ? FOR UPDATE',
       [bidderId]
     );
     const user = uRows[0];
     if (!user) return void (result = { err: 4042, msg: 'Bidder not found' });
-    if (Number(user.wallet_balance) < Number(amount))
+    if (Number(user.wallet_balance) < walletNeeded)
       return void (result = { err: 4004, msg: 'Insufficient wallet balance' });
 
     // 6. Anti-snipe: if we're inside the snipe window, extend ends_at.
@@ -114,7 +140,7 @@ async function placeBid(ws, id, payload, ctx) {
     const ins = await c.query(
       `INSERT INTO bids (auction_id, bidder_id, amount, status, version)
        VALUES (?, ?, ?, 0, 1)`,
-      [auctionId, bidderId, amount]
+      [auctionId, bidderId, amt]
     );
     const newBidId = ins[0].insertId;
     await c.query(
@@ -128,80 +154,72 @@ async function placeBid(ws, id, payload, ctx) {
           SET current_bid = ?, highest_bidder = ?,
               extended_until = IFNULL(?, extended_until)
         WHERE id = ?`,
-      [amount, bidderId, extendedUntil, auctionId]
+      [amt, bidderId, extendedUntil, auctionId]
     );
 
     // 9. Open / update the escrow hold for this bidder.
-    const [eRows] = await c.query(
-      `SELECT id, status, amount FROM escrow_accounts
-        WHERE auction_id = ? AND buyer_id = ? AND status = 0`,
-      [auctionId, bidderId]
-    );
-    if (eRows.length === 0) {
+    if (existingHold === 0) {
       eIns = await c.query(
         `INSERT INTO escrow_accounts (auction_id, buyer_id, seller_id, amount, status)
          VALUES (?, ?, ?, ?, 0)`,
-        [auctionId, bidderId, auction.seller_id, amount]
+        [auctionId, bidderId, auction.seller_id, amt]
       );
       await c.query(
         `UPDATE users SET wallet_balance = wallet_balance - ? WHERE id = ?`,
-        [amount, bidderId]
+        [amt, bidderId]
       );
-      const [esRows] = await c.query(
-        `SELECT id FROM escrow_accounts WHERE auction_id = ? AND buyer_id = ? AND status = 0`,
-        [auctionId, bidderId]
-      );
-      const escrowId = esRows[0]?.id ?? eIns[0].insertId;
+      const escrowId = eIns[0].insertId;
       await c.query(
         `INSERT INTO settlement_ledger (escrow_id, auction_id, user_id, delta, type)
          VALUES (?, ?, ?, ?, 0)`,
-        [escrowId, auctionId, bidderId, -Number(amount)]
+        [escrowId, auctionId, bidderId, -amt]
       );
-    } else {
-      // Existing hold: move funds to the new amount (top-up or release).
-      const oldAmt = Number(eRows[0].amount);
-      if (Number(amount) > oldAmt) {
-        const delta = Number(amount) - oldAmt;
-        await c.query(
-          `UPDATE users SET wallet_balance = wallet_balance - ? WHERE id = ?`,
-          [delta, bidderId]
-        );
-        await c.query(
-          `UPDATE escrow_accounts SET amount = ? WHERE id = ?`,
-          [amount, eRows[0].id]
-        );
-        await c.query(
-          `INSERT INTO settlement_ledger (escrow_id, auction_id, user_id, delta, type)
-           VALUES (?, ?, ?, ?, 0)`,
-          [eRows[0].id, auctionId, bidderId, -delta]
-        );
-      }
+    } else if (amt > existingHold) {
+      // Existing hold: top up only the delta.
+      const delta = amt - existingHold;
+      await c.query(
+        `UPDATE users SET wallet_balance = wallet_balance - ? WHERE id = ?`,
+        [delta, bidderId]
+      );
+      await c.query(
+        `UPDATE escrow_accounts SET amount = ? WHERE auction_id = ? AND buyer_id = ? AND status = 0`,
+        [amt, auctionId, bidderId]
+      );
+      await c.query(
+        `INSERT INTO settlement_ledger (escrow_id, auction_id, user_id, delta, type)
+         SELECT id, ?, ?, ?, 0 FROM escrow_accounts
+          WHERE auction_id = ? AND buyer_id = ? AND status = 0`,
+        [auctionId, bidderId, -delta, auctionId, bidderId]
+      );
     }
+
     // 10. Outbid notification to previous highest bidder.
     if (auction.highest_bidder && Number(auction.highest_bidder) !== Number(bidderId)) {
       await c.query(
         `INSERT INTO notifications (user_id, auction_id, ntype, payload_json)
          VALUES (?, ?, 'bid_outbid', ?)`,
         [auction.highest_bidder, auctionId,
-         JSON.stringify({ newBidderId: bidderId, newAmount: Number(amount) })]
+         JSON.stringify({ newBidderId: bidderId, newAmount: amt })]
       );
     }
 
-    // 11. Event log.
+    // 11. Event log (carry the real prev_status for audit).
     await c.query(
       `INSERT INTO auction_events (auction_id, event_type, actor_id, prev_status, new_status, detail_json)
-       VALUES (?, 'bid', ?, 0, 0, ?)`,
-      [auctionId, bidderId,
-       JSON.stringify({ bidId: newBidId, amount: Number(amount), extendedUntil })]
+       VALUES (?, 'bid', ?, ?, ?, ?)`,
+      [auctionId, bidderId, auction.status, auction.status,
+       JSON.stringify({ bidId: newBidId, amount: amt, extendedUntil })]
     );
 
     result = {
       auctionId,
       bidId: newBidId,
-      amount: Number(amount),
+      amount: amt,
       highestBidderId: Number(bidderId),
       extendedUntil: extendedUntil,
-      escrowId: eRows.length ? eRows[0].id : (eIns ? eIns[0].insertId : null),
+      escrowId: existingHold > 0
+        ? Number(ePre[0].id ?? 0) || undefined
+        : (eIns ? eIns[0].insertId : null),
     };
   });
 
@@ -273,21 +291,46 @@ async function handleItem(ws, id, payload, ctx) {
 }
 
 async function handleListAuctions(ws, id, payload, ctx) {
+  const VALID = Object.values(AUCTION);
+  const status = VALID.includes(payload.status) ? payload.status : AUCTION.ACTIVE;
+  const limit = Math.min(Math.max(Number(payload.limit) || 50, 1), 200);
   const [rows] = await query(
     `SELECT a.*, i.title AS item_title, i.item_type,
             i.starting_bid, i.min_increment
        FROM auctions a JOIN items i ON i.id = a.item_id
       WHERE a.status = ?
-      ORDER BY a.ends_at ASC`,
-    [payload.status ?? AUCTION.ACTIVE]
+      ORDER BY a.ends_at ASC
+      LIMIT ?`,
+    [status, limit]
   );
   ok(ws, id, { auctions: rows });
 }
 
 async function handleEscrowStatus(ws, id, payload, ctx) {
-  const { auctionId } = payload;
+  const { auctionId, userId } = payload;
   if (!auctionId) return err(ws, id, 4000, 'auctionId required');
-  const [rows] = await query(
+  // A user may inspect escrow state only for lots they participate in
+  // (as bidder or as the lot's seller); admin may inspect any lot.
+  let allowed = false;
+  if (userId) {
+    const [me] = await query('SELECT role FROM users WHERE id = ?', [userId]);
+    if (me[0] && me[0].role === 'admin') {
+      allowed = true;
+    } else {
+      const [rows] = await query(
+        `SELECT 1 FROM users u
+          WHERE u.id = ? AND (
+            u.id = (SELECT seller_id FROM auctions WHERE id = ?)
+            OR EXISTS (SELECT 1 FROM escrow_accounts
+                        WHERE auction_id = ? AND buyer_id = u.id)
+          ) LIMIT 1`,
+        [userId, auctionId, auctionId]
+      );
+      allowed = rows.length > 0;
+    }
+  }
+  if (!allowed) return err(ws, id, 4003, 'Not authorized to inspect this escrow');
+  const [escrows] = await query(
     `SELECT e.*, u.username AS buyer_name, s.username AS seller_name
        FROM escrow_accounts e
        JOIN users u ON u.id = e.buyer_id
@@ -295,7 +338,7 @@ async function handleEscrowStatus(ws, id, payload, ctx) {
       WHERE e.auction_id = ? AND e.status = 0`,
     [auctionId]
   );
-  ok(ws, id, { escrows: rows });
+  ok(ws, id, { escrows });
 }
 
 async function handleNotifyRead(ws, id, payload, ctx) {

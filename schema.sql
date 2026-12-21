@@ -71,9 +71,8 @@ CREATE TABLE IF NOT EXISTS auctions (
   id              INT UNSIGNED  NOT NULL AUTO_INCREMENT,
   item_id         INT UNSIGNED  NOT NULL,
   seller_id       INT UNSIGNED  NOT NULL,
-  buyer_id        INT UNSIGNED  NULL,           -- current highest bidder (live)
+  highest_bidder  INT UNSIGNED  NULL,           -- current highest bidder (live)
   current_bid     DECIMAL(12,2) NOT NULL,
-  highest_bidder  INT UNSIGNED  NULL,
   status          TINYINT       NOT NULL DEFAULT 0,
   started_at      DATETIME      NOT NULL,
   ends_at         DATETIME      NOT NULL,
@@ -85,7 +84,8 @@ CREATE TABLE IF NOT EXISTS auctions (
   KEY idx_item (item_id),
   KEY idx_ends_status (status, ends_at),
   CONSTRAINT fk_auctions_item FOREIGN KEY (item_id) REFERENCES items (id),
-  CONSTRAINT fk_auctions_seller FOREIGN KEY (seller_id) REFERENCES users (id)
+  CONSTRAINT fk_auctions_seller FOREIGN KEY (seller_id) REFERENCES users (id),
+  CONSTRAINT fk_auctions_highbidder FOREIGN KEY (highest_bidder) REFERENCES users (id)
 ) ENGINE=InnoDB;
 
 -- ------------------------------------------------------------
@@ -123,8 +123,13 @@ CREATE TABLE IF NOT EXISTS escrow_accounts (
   locked_at     DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
   released_at   DATETIME     NULL,
   PRIMARY KEY (id),
-  KEY idx_auction (auction_id),
-  CONSTRAINT fk_escrow_auction FOREIGN KEY (auction_id) REFERENCES auctions (id)
+  -- At most one active hold per (auction, buyer); released/refunded
+  -- rows accumulate as history.
+  CONSTRAINT uq_escrow_active UNIQUE KEY (auction_id, buyer_id, status),
+  KEY idx_escrow_auction (auction_id),
+  CONSTRAINT fk_escrow_auction FOREIGN KEY (auction_id) REFERENCES auctions (id),
+  CONSTRAINT fk_escrow_buyer   FOREIGN KEY (buyer_id)   REFERENCES users (id),
+  CONSTRAINT fk_escrow_seller  FOREIGN KEY (seller_id)  REFERENCES users (id)
 ) ENGINE=InnoDB;
 
 -- ------------------------------------------------------------
@@ -142,9 +147,11 @@ CREATE TABLE IF NOT EXISTS settlement_ledger (
   ref           VARCHAR(64)    NULL,
   created_at    DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
-  KEY idx_escrow (escrow_id),
-  KEY idx_user (user_id),
-  CONSTRAINT fk_ledger_escrow FOREIGN KEY (escrow_id) REFERENCES escrow_accounts (id)
+  KEY idx_ledger_escrow (escrow_id),
+  KEY idx_ledger_user (user_id),
+  CONSTRAINT fk_ledger_escrow FOREIGN KEY (escrow_id) REFERENCES escrow_accounts (id),
+  CONSTRAINT fk_ledger_user   FOREIGN KEY (user_id)   REFERENCES users (id),
+  CONSTRAINT fk_ledger_auction FOREIGN KEY (auction_id) REFERENCES auctions (id)
 ) ENGINE=InnoDB;
 
 -- ------------------------------------------------------------
@@ -193,8 +200,9 @@ CREATE TABLE IF NOT EXISTS notifications (
   is_read       TINYINT(1)     NOT NULL DEFAULT 0,
   created_at    DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id),
-  KEY idx_user_unread (user_id, is_read, created_at),
-  CONSTRAINT fk_notif_user FOREIGN KEY (user_id) REFERENCES users (id)
+  KEY idx_notif_user_unread (user_id, is_read, created_at),
+  CONSTRAINT fk_notif_user    FOREIGN KEY (user_id)    REFERENCES users (id),
+  CONSTRAINT fk_notif_auction FOREIGN KEY (auction_id) REFERENCES auctions (id)
 ) ENGINE=InnoDB;
 
 -- ------------------------------------------------------------
@@ -202,11 +210,11 @@ CREATE TABLE IF NOT EXISTS notifications (
 --    Hot-reloadable knobs the engine reads at boot.
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS system_config (
-  key           VARCHAR(64)    NOT NULL,
+  config_key    VARCHAR(64)    NOT NULL,
   value         VARCHAR(255)   NOT NULL,
   description   VARCHAR(255)   NULL,
   updated_at    DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  PRIMARY KEY (key)
+  PRIMARY KEY (config_key)
 ) ENGINE=InnoDB;
 
 -- ------------------------------------------------------------
@@ -242,7 +250,9 @@ CREATE TABLE IF NOT EXISTS auction_events (
   created_at    DATETIME(3)   NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   PRIMARY KEY (id),
   KEY idx_auction_type (auction_id, event_type),
-  KEY idx_created (created_at)
+  KEY idx_created (created_at),
+  CONSTRAINT fk_evt_auction FOREIGN KEY (auction_id) REFERENCES auctions (id),
+  CONSTRAINT fk_evt_actor   FOREIGN KEY (actor_id)   REFERENCES users (id)
 ) ENGINE=InnoDB;
 
 SET FOREIGN_KEY_CHECKS = 1;
@@ -252,7 +262,7 @@ SET FOREIGN_KEY_CHECKS = 1;
 -- ============================================================
 
 -- system_config defaults
-INSERT IGNORE INTO system_config (key, value, description) VALUES
+INSERT IGNORE INTO system_config (config_key, value, description) VALUES
   ('auction_duration_sec',   '30',   'Default duration for new lots'),
   ('anti_snipe_window_sec',  '5',    'Bids in this window extend the lot'),
   ('settlement_grace_sec',   '10',   'Escrow auto-settles after this grace'),

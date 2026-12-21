@@ -17,6 +17,7 @@ const { WebSocketServer, WebSocket } = require('ws');
 const { pool, query, close: closeDb } = require('./db');
 const { dispatch } = require('./handlers');
 const { createEngine } = require('./auctionEngine');
+const { createInternalEvents } = require('./internalEvents');
 
 /* ----------------------------------------------------------------
  * Config from env
@@ -25,6 +26,9 @@ const HOST    = process.env.WS_HOST   || '0.0.0.0';
 const PORT    = Number(process.env.WS_PORT) || 8080;
 const PATH    = process.env.WS_PATH   || '/ws';
 const HB_SEC  = Number(process.env.HEARTBEAT_INTERVAL) || 15;
+// Shared secret alosaurus-backend-go must send in X-Internal-Secret.
+// Empty = route is open (dev). Set it in prod.
+const INTERNAL_SECRET = process.env.INTERNAL_SECRET || '';
 
 const log = {
   info: (...a) => console.log('[INFO ]', new Date().toISOString(), ...a),
@@ -101,14 +105,31 @@ async function handleLogin(ws, msg) {
 }
 
 /* ----------------------------------------------------------------
+ * Internal event webhook: alosaurus-backend-go POSTs EventEnvelopes
+ * here; we fan them out to registered Java client sockets.
+ * ---------------------------------------------------------------- */
+const handleInternalEvents = createInternalEvents({
+  userRegistry,
+  log,
+  internalSecret: INTERNAL_SECRET,
+});
+
+/* ----------------------------------------------------------------
  * WebSocket server
  * ---------------------------------------------------------------- */
 const server = http.createServer((req, res) => {
-  if (req.url === '/health') {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  if (url.pathname === '/health') {
     // Cheap health endpoint: 200 if pool is up.
     pool.query('SELECT 1')
       .then(() => res.writeHead(200).end('ok'))
       .catch(() => res.writeHead(503).end('db unreachable'));
+  } else if (url.pathname === '/internal/events') {
+    handleInternalEvents(req, res)
+      .catch((e) => {
+        log.error('internal/events handler error', e.message);
+        res.writeHead(500).end();
+      });
   } else {
     res.writeHead(404).end();
   }
