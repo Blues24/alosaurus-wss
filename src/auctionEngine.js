@@ -313,8 +313,10 @@ function createEngine(deps) {
       //    winner's release until releaseEscrow() fires (below).
       const graceSec = await getConfig(c, 'settlement_grace_sec', 0);
       if (graceSec <= 0) {
-        return await finalizeSettlement(c, auctionId, winnerId, sellerId,
+        await finalizeSettlement(c, auctionId, winnerId, sellerId,
           amount, status, staleClosed);
+        sold = true; // winner credited inside this tx
+        return 0;
       }
       return graceSec * 1000; // caller schedules releaseEscrow()
     });
@@ -323,20 +325,19 @@ function createEngine(deps) {
     // or lost the race) or graceSec*1000 (winner's release is deferred).
     graceMs = grace;
 
-    if (!applied && graceMs === 0) return; // lost the race
+    if (!applied && !sold && graceMs === 0) return; // lost the race
 
     if (graceMs > 0) {
-      // Defer the final credit by the grace window. The 1s tick has
-      // already stopped tracking this lot; a one-shot timer releases
-      // it. unref() keeps the timer from holding the event loop open
-      // on shutdown (stop() clears these via the timers map).
+      // Stop the 1s tick BEFORE installing the grace timer, otherwise
+      // the leaked interval overwrites nothing but keeps polling and
+      // its next tick calls untrack(), which would clear this very
+      // grace timer and leave the lot stuck in ESCROW.
+      untrack(auctionId);
       const g = setTimeout(() => {
-        timers.delete(auctionId);
         releaseEscrow(auctionId, winnerId, sellerId, amount, staleClosed)
           .catch((e) => log.error(`engine: releaseEscrow ${auctionId}`, e.message));
       }, graceMs);
       g.unref();
-      timers.set(auctionId, g);
       log.info(`engine: auction ${auctionId} ESCROW, releasing in ${graceMs}ms`);
       return;
     }
@@ -474,17 +475,39 @@ function createEngine(deps) {
   }
 
   /**
-   * Boot: pick up every active / snipe_hold auction and start its timer.
+   * Boot: pick up every live / in-grace auction and start its timer.
    * Called from server.js on startup AND after any new auction is
    * created while the server is running.
+   *
+   * ESCROW lots (winner held, awaiting the grace window) are
+   * re-scheduled with a fresh releaseEscrow() timer so a restart
+   * does not leave the lot stuck forever.
    */
   async function recover() {
-    const [rows] = await query(
+    const [live] = await query(
       `SELECT id FROM auctions WHERE status IN (?, ?)`,
       [AUCTION.ACTIVE, AUCTION.SNIPE_HOLD]
     );
-    for (const r of rows) track(r.id);
-    log.info(`engine: recovered ${rows.length} live auctions`);
+    for (const r of live) track(r.id);
+
+    const [inGrace] = await query(
+      `SELECT id, highest_bidder, seller_id, current_bid FROM auctions
+        WHERE status = ?`,
+      [AUCTION.ESCROW]
+    );
+    for (const r of inGrace) {
+      const winnerId = Number(r.highest_bidder);
+      const sellerId = Number(r.seller_id);
+      const amount = Number(r.current_bid);
+      const graceMs = 10000; // conservative default; matches the schema seed
+      const g = setTimeout(() => {
+        releaseEscrow(r.id, winnerId, sellerId, amount, 0)
+          .catch((e) => log.error(`engine: releaseEscrow ${r.id}`, e.message));
+      }, graceMs);
+      g.unref();
+      log.info(`engine: re-scheduling ESCROW auction ${r.id} (grace ${graceMs}ms)`);
+    }
+    log.info(`engine: recovered ${live.length} live + ${inGrace.length} in-grace auctions`);
   }
 
   /**

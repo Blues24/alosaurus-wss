@@ -86,14 +86,25 @@ function unregisterUser(userId, ws) {
  * tracks which user owns which socket.
  * ---------------------------------------------------------------- */
 async function handleLogin(ws, msg) {
-  const { userId, token } = msg.payload || {};
+  const { userId } = msg.payload || {};
   const uid = Number(userId);
   if (!userId || !Number.isInteger(uid) || uid <= 0) {
     safeSend(ws, { action: 'err', id: msg.id, error: { code: 4001, message: 'login.userId must be a positive integer' } });
     return;
   }
   // Presence + active check: user must exist and not be deactivated.
-  const [rows] = await query('SELECT id, is_active FROM users WHERE id = ?', [uid]);
+  let rows;
+  try {
+    [rows] = await query('SELECT id, is_active FROM users WHERE id = ?', [uid]);
+  } catch (e) {
+    log.error(`login query failed for user ${uid}: ${e.message}`);
+    safeSend(ws, { action: 'err', id: msg.id, error: { code: 5000, message: 'login failed' } });
+    return;
+  }
+  // The socket may have closed while the query was in flight; don't
+  // register a dead socket into userRegistry (the heartbeat sweep
+  // would never clean it up because it only walks allSockets).
+  if (ws.readyState !== 1) return;
   if (rows.length === 0) {
     safeSend(ws, { action: 'err', id: msg.id, error: { code: 4040, message: 'user not found' } });
     return;
@@ -129,7 +140,15 @@ const handleInternalEvents = createInternalEvents({
  * WebSocket server
  * ---------------------------------------------------------------- */
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  // A malformed request target or Host header must not crash the
+  // server: treat it as a 400 and move on.
+  let url;
+  try {
+    url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  } catch (_) {
+    res.writeHead(400).end('bad request');
+    return;
+  }
   if (url.pathname === '/health') {
     // Cheap health endpoint: 200 if pool is up.
     pool.query('SELECT 1')
@@ -166,6 +185,13 @@ wss.on('connection', (ws, req) => {
     let msg;
     try {
       msg = JSON.parse(data.toString());
+      // JSON.parse('null') / '42' / '"x"' all succeed but are not
+      // objects; guard so a malformed frame can't throw outside the
+      // try block and take the process down.
+      if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) {
+        safeSend(ws, { action: 'err', id: null, error: { code: 4220, message: 'invalid JSON' } });
+        return;
+      }
     } catch (_) {
       safeSend(ws, { action: 'err', id: null, error: { code: 4220, message: 'invalid JSON' } });
       return;

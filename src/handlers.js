@@ -103,12 +103,13 @@ async function placeBid(ws, id, payload, ctx) {
     // 3. Validate amount against current bid + increment.
     //    First bid (no winner yet) may open at exactly starting_bid;
     //    later bids must exceed the current bid by at least the
-    //    increment.
+    //    increment. All money is rounded to cents so float drift
+    //    (e.g. 1.10 + 0.20 = 1.3000000000000003) can't reject a
+    //    valid bid.
     const hasWinner = auction.highest_bidder != null;
-    const current = Number(auction.current_bid);
-    const minNext = hasWinner
-      ? current + Number(item.min_increment)
-      : Number(item.starting_bid);
+    const current = Math.round(Number(auction.current_bid) * 100) / 100;
+    const inc = Math.round(Number(item.min_increment) * 100) / 100;
+    const minNext = Math.round((hasWinner ? current + inc : Number(item.starting_bid)) * 100) / 100;
     if (amt < minNext)
       return void (result = { err: 4001, msg: `Bid must be >= ${minNext.toFixed(2)}` });
 
@@ -293,8 +294,13 @@ async function handleBids(ws, id, payload, ctx) {
 async function handleItem(ws, id, payload, ctx) {
   const { itemId } = payload;
   if (!itemId) return err(ws, id, 4000, 'itemId required');
+  // Select item columns explicitly (not i.*) so the hidden
+  // reserve_price floor never reaches the client.
   const [iRows] = await query(
-    `SELECT i.*, a.id AS auction_id, a.status AS auction_status,
+    `SELECT i.id, i.seller_id, i.title, i.description, i.item_type,
+            i.media_url, i.starting_bid, i.min_increment, i.duration_sec,
+            i.anti_snipe_win, i.is_active, i.created_at,
+            a.id AS auction_id, a.status AS auction_status,
             a.current_bid, a.highest_bidder, a.ends_at, a.extended_until
        FROM items i LEFT JOIN auctions a ON a.item_id = i.id AND a.status IN (0,1,2)
       WHERE i.id = ?`,
