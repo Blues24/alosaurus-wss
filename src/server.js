@@ -128,10 +128,10 @@ async function handleLogin(ws, msg) {
     }
   }
 
-  // Presence + active check: user must exist and not be deactivated.
+  // Presence + active check: bidder must exist and have status_akun = 'Aktif'.
   let rows;
   try {
-    [rows] = await query('SELECT id, is_active FROM users WHERE id = ?', [uid]);
+    [rows] = await query('SELECT id, status_akun FROM bidder WHERE id = ?', [uid]);
   } catch (e) {
     log.error(`login query failed for user ${uid}: ${e.message}`);
     safeSend(ws, { action: 'err', id: msg.id ?? null, error: { code: 5000, message: 'login failed' } });
@@ -145,7 +145,7 @@ async function handleLogin(ws, msg) {
     safeSend(ws, { action: 'err', id: msg.id ?? null, error: { code: 4040, message: 'user not found' } });
     return;
   }
-  if (!rows[0].is_active) {
+  if (String(rows[0].status_akun || '').trim().toLowerCase() !== 'aktif') {
     safeSend(ws, { action: 'err', id: msg.id ?? null, error: { code: 4003, message: 'user deactivated' } });
     return;
   }

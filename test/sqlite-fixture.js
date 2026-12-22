@@ -48,7 +48,7 @@ function applySchema() {
     .join('\n')
     .split(';')
     .map(s => s.trim())
-    .filter(s => s && !/^(SET NAMES|SET FOREIGN_KEY)/i.test(s));
+    .filter(s => s && !/^(SET NAMES|SET FOREIGN_KEY|CREATE DATABASE|USE\s+)/i.test(s));
 
   for (const stmt of statements) {
     if (!stmt.trim()) continue;

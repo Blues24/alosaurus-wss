@@ -52,10 +52,10 @@ function translateMySQLToSQLite(sql) {
   s = s.replace(/INSERT\s+IGNORE\s+INTO/gi, 'INSERT OR IGNORE INTO');
   s = s.replace(/IFNULL\s*\(/gi, 'COALESCE(');
   s = s.replace(/CURRENT_TIMESTAMP\(3\)/gi, 'CURRENT_TIMESTAMP');
-  s = s.replace(/\bNOW\(\)\s*\+\s*INTERVAL\s+(\d+)\s+SECOND/gi,
-    (m, n) => `DATETIME('now', '+7 hours', '+${n} seconds')`);
+  s = s.replace(/\bNOW\(\)\s*([+-])\s*INTERVAL\s+(\d+)\s+(SECOND|MINUTE|HOUR)\b/gi,
+    (m, sign, n, unit) => `DATETIME('now', '+7 hours', '${sign}${n} ${unit.toLowerCase()}s')`);
   s = s.replace(/\bNOW\(\)/gi, "DATETIME('now', '+7 hours')");
-  s = s.replace(/\s*\+\s*INTERVAL\s+\d+\s+SECOND\s*/g, '');
+  s = s.replace(/\s*[+-]\s*INTERVAL\s+\d+\s+(SECOND|MINUTE|HOUR)\s*/gi, '');
   s = s.replace(/TIMESTAMP\(3\)/gi, 'TIMESTAMP');
   s = s.replace(/\bENUM\s*\(([^)]*)\)/gi, 'TEXT');
   s = s.replace(/\bDECIMAL\s*\(\s*\d+\s*,\s*\d+\s*\)/gi, 'REAL');
@@ -63,15 +63,21 @@ function translateMySQLToSQLite(sql) {
   s = s.replace(/\bTINYINT\b/gi, 'INTEGER');
   s = s.replace(/\bINT\s+UNSIGNED/gi, 'INTEGER');
   s = s.replace(/\bBIGINT\s+UNSIGNED/gi, 'INTEGER');
-  s = s.replace(/\bUNSIGNED\b/g, '');
+  s = s.replace(/\bBIGINT\b/gi, 'INTEGER');
+  s = s.replace(/\bUNSIGNED\b/gi, '');
   s = s.replace(/ON\s+UPDATE\s+CURRENT_TIMESTAMP/gi, '');
   s = s.replace(/\bAUTO_INCREMENT/gi, 'AUTOINCREMENT');
   // Promote AUTO_INCREMENT columns to inline PRIMARY KEY AUTOINCREMENT and
   // drop only the matching trailing PRIMARY KEY (col) clause per statement,
   // preserving PRIMARY KEY on non-autoincrement tables (e.g. system_config).
+  // Also handles MySQL column-inline order `id INT AUTOINCREMENT PRIMARY KEY`.
   s = s.split(';').map((stmt) => {
     let promotedCol = null;
-    let out = stmt.replace(/\b(\w+)\s+INTEGER\s+NOT\s+NULL\s+AUTOINCREMENT\b/gi, (_, col) => {
+    let out = stmt.replace(/\b(\w+)\s+(?:INT|INTEGER)\s+AUTOINCREMENT\s+PRIMARY\s+KEY\b/gi, (_, col) => {
+      promotedCol = col;
+      return `${col} INTEGER PRIMARY KEY AUTOINCREMENT`;
+    });
+    out = out.replace(/\b(\w+)\s+(?:INT|INTEGER)\s+NOT\s+NULL\s+AUTOINCREMENT\b/gi, (_, col) => {
       promotedCol = col;
       return `${col} INTEGER PRIMARY KEY AUTOINCREMENT`;
     });
@@ -85,7 +91,7 @@ function translateMySQLToSQLite(sql) {
   s = s.replace(/\bCOLLATE\s+\w+/gi, '');
   s = s.replace(/CONSTRAINT\s+\w+\s+UNIQUE\s+KEY\s*\(([^)]*)\)/gi, 'UNIQUE ($1)');
   s = s.replace(/\bUNIQUE\s+KEY\s+\w+\s*\(([^)]*)\)/gi, 'UNIQUE ($1)');
-  s = s.replace(/^\s*KEY\s+\w+\s*\(.*?\)\s*,?\s*$/gm, '');
+  s = s.replace(/^\s*(?:KEY|INDEX)\s+\w+\s*\(.*?\)\s*,?\s*$/gm, '');
   s = s.replace(/,\s*\)/g, ')');
   return s;
 }
@@ -184,7 +190,7 @@ if (driver === 'sqlite') {
     port:     Number(process.env.DB_PORT) || 3306,
     user:     process.env.DB_USER     || 'alosaurus',
     password: process.env.DB_PASSWORD || 'change_me',
-    database: process.env.DB_NAME     || 'alosaurus',
+    database: process.env.DB_NAME     || 'alosaurus_db',
     waitForConnections: true,
     queueLimit: 0,
     connectionLimit: Number(process.env.DB_POOL_SIZE) || 4,

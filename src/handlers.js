@@ -1,6 +1,15 @@
 /**
  * handlers.js — WebSocket action router & row-level locking bid/escrow logic.
  *
+ * Aligned with the canonical alosaurus-db schema:
+ *   bidder, seller, item, kurasi_lot, sesi_lelang, riwayat_bid,
+ *   transaksi_escrow (+ kategori, rarity, platform, metode_pembayaran,
+ *   jenis_pajak).
+ *
+ * WSS-only supporting tables (to be added to alosaurus-db by the DB team):
+ *   settlement_ledger, item_variants, auction_watchers, notifications,
+ *   system_config, auction_events.
+ *
  * Client protocol (Java side):
  *   Every client->server message is JSON:
  *     { "action": "<name>", "id": <requestId>, "payload": {...} }
@@ -11,11 +20,11 @@
  *   ping          — heartbeat ack
  *   watch         — subscribe to an auction (auction_watchers)
  *   unwatch       — unsubscribe
- *   bids          — list active bids for an auction
- *   bid           — place a bid (row-level lock + escrow hold)
- *   escrow_status — check escrow state for an auction
- *   item          — fetch a single item snapshot + live auction state
- *   list_auctions — active auctions
+ *   bids          — list bid history for a session (riwayat_bid)
+ *   bid           — place a bid (row-level lock + bidder open-hold invariant)
+ *   escrow_status — check active hold or settled transaksi_escrow for a session
+ *   item          — fetch a single item snapshot + active sesi_lelang state
+ *   list_auctions — list sesi_lelang by status_sesi
  *   notify        — mark notifications read
  */
 'use strict';
@@ -24,23 +33,31 @@ const { query, tx } = require('./db');
 const { dbTimeToMs, msToDbTime } = require('./timeutil');
 
 /* ------------------------------------------------------------------
- * Auction status constants (mirrors schema.sql comments)
+ * Session status constants (matches alosaurus-db & Go backend)
  * ------------------------------------------------------------------ */
 const AUCTION = Object.freeze({
-  ACTIVE: 0, SNIPE_HOLD: 1, ESCROW: 2, SETTLED: 3, CANCELLED: 4, EXPIRED: 5,
+  WAITING:   'Menunggu',
+  ACTIVE:    'Aktif',
+  SETTLED:   'Selesai',
+  CANCELLED: 'Dibatalkan',
 });
+
+const DEFAULT_ANTI_SNIPE_SEC = Math.max(0, Number(process.env.ANTI_SNIPE_WINDOW) || 30);
 
 /* ------------------------------------------------------------------
  * Helpers
  * ------------------------------------------------------------------ */
 
-const MAX_MONEY = 9999999999.99; // DECIMAL(12,2) ceiling
-
-const cents = (n) => Math.round(Number(n) * 100) / 100;
+class AbortTxError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
 
 /**
- * Parse a positive safe integer id (rejects booleans, floats, arrays,
- * objects, hex strings).
+ * Parse a positive safe integer id or BIGINT Rupiah amount
+ * (rejects booleans, floats, arrays, objects, hex strings).
  */
 function parsePosInt(v) {
   if (typeof v === 'number') {
@@ -53,6 +70,14 @@ function parsePosInt(v) {
     return Number.isSafeInteger(n) && n > 0 ? n : null;
   }
   return null;
+}
+
+async function getConfigNum(conn, key, fallback) {
+  const [rows] = await conn.query(
+    'SELECT value FROM system_config WHERE config_key = ?', [key]);
+  const raw = rows[0] ? rows[0].value : null;
+  const n = raw != null && String(raw).trim() !== '' ? Number(raw) : NaN;
+  return Number.isFinite(n) ? n : fallback;
 }
 
 function ok(ws, id, data) {
@@ -79,200 +104,204 @@ function broadcastToUser(userRegistry, userId, action, data) {
 }
 
 /* ------------------------------------------------------------------
- * Core: place a bid with row-level lock + escrow hold
+ * Core: place a bid with row-level lock + open-hold invariant
+ *
+ * Matches alosaurus-application-tier (internal/service/auction_service.go):
+ *   - Only sesi_lelang.id_pemenang_sementara holds funds in bidder.saldo_tertahan.
+ *   - Outbid incumbent's full hold returns to saldo_tersedia atomically.
+ *   - Returning/incumbent bidder only tops up (amount - myHold).
+ *   - riwayat_bid is append-only audit history.
+ *   - Anti-snipe extends sesi_lelang.waktu_selesai directly.
  * ------------------------------------------------------------------ */
 async function placeBid(ws, id, payload, ctx) {
-  const auctionId = parsePosInt(payload.auctionId);
-  const { amount } = payload;
+  const auctionId = parsePosInt(payload.auctionId ?? payload.sesiId);
   // The bidder is always the logged-in identity on this socket
   // (ctx.actorId, set by handleLogin); a client-supplied bidderId
   // would let one socket debit another user's wallet.
   const bidderId = parsePosInt(ctx && ctx.actorId);
+  // Money in alosaurus-db is BIGINT (whole IDR integer).
+  const amt = parsePosInt(payload.amount);
 
-  // Amount is money: accept only number/string, coerce to a finite
-  // number, round to cents, and enforce DECIMAL(12,2) ceiling so the
-  // column never sees float drift or out-of-range errors.
-  const validAmtType = typeof amount === 'number' || typeof amount === 'string';
-  const amt = validAmtType ? cents(amount) : NaN;
-  if (!auctionId || !bidderId || !Number.isFinite(amt) || !(amt > 0) || amt > MAX_MONEY) {
-    return err(ws, id, 4000, 'login required; valid auctionId and finite amount in (0, 9999999999.99]');
+  if (!auctionId || !bidderId || !amt) {
+    return err(ws, id, 4000, 'login required; valid auctionId and positive integer amount required');
   }
 
   let result;
-  await tx(async (c) => {
-    // 1. Row-level lock the auction (blocks concurrent bid writes).
-    const [aRows] = await c.query(
-      'SELECT * FROM auctions WHERE id = ? FOR UPDATE',
-      [auctionId]
-    );
-    const auction = aRows[0];
-    if (!auction) return void (result = { err: 4040, msg: 'Auction not found' });
-    // SNIPE_HOLD is still live (engine is just holding the clock);
-    // both ACTIVE and SNIPE_HOLD accept bids.
-    if (auction.status !== AUCTION.ACTIVE && auction.status !== AUCTION.SNIPE_HOLD)
-      return void (result = { err: 4090, msg: `Auction is not live (status ${auction.status})` });
-
-    // 2. Fetch item rules (increment, anti-snipe window, reserve).
-    const [iRows] = await c.query(
-      'SELECT starting_bid, min_increment, anti_snipe_win, reserve_price FROM items WHERE id = ?',
-      [auction.item_id]
-    );
-    const item = iRows[0];
-    if (!item) return void (result = { err: 4041, msg: 'Item not found' });
-
-    // 2b. Clock check first: a bid must land before the effective end
-    //    (ends_at or any snipe extension). Runs before amount
-    //    validation so a late bid gets 4002, not a confusing 4001.
-    const nowMs = Date.now();
-    const endsMs = dbTimeToMs(auction.ends_at) ?? 0;
-    const extMs = auction.extended_until ? (dbTimeToMs(auction.extended_until) || 0) : 0;
-    const effectiveEndMs = Math.max(endsMs, extMs);
-    if (nowMs >= effectiveEndMs)
-      return void (result = { err: 4002, msg: 'Auction has ended' });
-
-    // 3. Validate amount against current bid + increment.
-    //    First bid (no winner yet) may open at exactly starting_bid;
-    //    later bids must exceed the current bid by at least the
-    //    increment. All money is rounded to cents so float drift
-    //    (e.g. 1.10 + 0.20 = 1.3000000000000003) can't reject a
-    //    valid bid.
-    const hasWinner = auction.highest_bidder != null;
-    const current = cents(auction.current_bid);
-    const inc = cents(item.min_increment);
-    const minNext = cents(hasWinner ? current + inc : Number(item.starting_bid));
-    if (amt < minNext)
-      return void (result = { err: 4001, msg: `Bid must be >= ${minNext.toFixed(2)}` });
-
-    // 3b. Reserve price (hidden floor): reject bids below it so the
-    //    lot cannot settle below the seller's minimum. The response
-    //    deliberately does NOT disclose the reserve amount.
-    if (item.reserve_price != null && amt < cents(item.reserve_price))
-      return void (result = { err: 4005, msg: 'Bid rejected' });
-
-    // 4. Verify bidder is not the seller.
-    if (Number(bidderId) === Number(auction.seller_id))
-      return void (result = { err: 4003, msg: 'Seller cannot bid on own lot' });
-
-    // 5. Wallet pre-check. If the bidder already holds an escrow on
-    //    this auction, only the top-up delta must come out of the
-    //    wallet; the already-held portion is not re-charged.
-    const [ePre] = await c.query(
-      `SELECT id, amount FROM escrow_accounts
-        WHERE auction_id = ? AND buyer_id = ? AND status = 0`,
-      [auctionId, bidderId]
-    );
-    const existingHold = ePre.length > 0 ? cents(ePre[0].amount) : 0;
-    const walletNeeded = Math.max(0, cents(amt - existingHold));
-
-    const [uRows] = await c.query(
-      'SELECT wallet_balance FROM users WHERE id = ? FOR UPDATE',
-      [bidderId]
-    );
-    const user = uRows[0];
-    if (!user) return void (result = { err: 4042, msg: 'Bidder not found' });
-    if (cents(user.wallet_balance) < walletNeeded)
-      return void (result = { err: 4004, msg: 'Insufficient wallet balance' });
-
-    // 6. Anti-snipe: if we're inside the snipe window, extend the
-    //    effective end. The extension anchors to extended_until when
-    //    a previous snipe already pushed the clock back; otherwise
-    //    it anchors to ends_at. effectiveEndMs was computed in 2b.
-    const snipeWinMs = Number(item.anti_snipe_win) * 1000;
-    const extendedUntil = (nowMs > effectiveEndMs - snipeWinMs)
-      ? msToDbTime(effectiveEndMs + snipeWinMs * 2)
-      : null;
-
-    // 7. Insert the new bid; mark the previous active one as overridden.
-    let eIns = null;
-    const ins = await c.query(
-      `INSERT INTO bids (auction_id, bidder_id, amount, status, version)
-       VALUES (?, ?, ?, 0, 1)`,
-      [auctionId, bidderId, amt]
-    );
-    const newBidId = ins[0].insertId;
-    await c.query(
-      'UPDATE bids SET status = 1 WHERE auction_id = ? AND status = 0 AND id != ?',
-      [auctionId, newBidId]
-    );
-
-    // 8. Update auction.
-    await c.query(
-      `UPDATE auctions
-          SET current_bid = ?, highest_bidder = ?,
-              extended_until = IFNULL(?, extended_until)
-        WHERE id = ?`,
-      [amt, bidderId, extendedUntil, auctionId]
-    );
-
-    // 9. Open / update the escrow hold for this bidder.
-    if (ePre.length === 0) {
-      eIns = await c.query(
-        `INSERT INTO escrow_accounts (auction_id, buyer_id, seller_id, amount, status)
-         VALUES (?, ?, ?, ?, 0)`,
-        [auctionId, bidderId, auction.seller_id, amt]
+  try {
+    await tx(async (c) => {
+      // 1. Row-level lock the session (blocks concurrent bid writes).
+      const [sRows] = await c.query(
+        'SELECT * FROM sesi_lelang WHERE id = ? FOR UPDATE',
+        [auctionId]
       );
+      const sesi = sRows[0];
+      if (!sesi) throw new AbortTxError(4040, 'Auction not found');
+
+      if (sesi.status_sesi !== AUCTION.ACTIVE) {
+        throw new AbortTxError(4090, `Auction is not live (status ${sesi.status_sesi})`);
+      }
+
+      // 2. Clock check first: bid must land within [waktu_mulai, waktu_selesai].
+      const nowMs = Date.now();
+      const mulaiMs = dbTimeToMs(sesi.waktu_mulai) ?? 0;
+      const selesaiMs = dbTimeToMs(sesi.waktu_selesai) ?? 0;
+      if (nowMs < mulaiMs || nowMs > selesaiMs) {
+        throw new AbortTxError(4002, 'Auction has ended');
+      }
+
+      // 3. Validate amount >= harga_saat_ini + kelipatan_bid (matches Go backend).
+      const current = Number(sesi.harga_saat_ini);
+      const inc = Number(sesi.kelipatan_bid);
+      if (!Number.isSafeInteger(inc) || inc < 0) {
+        throw new AbortTxError(5000, 'Invalid session kelipatan_bid');
+      }
+      const minNext = current + inc;
+      if (amt < minNext) {
+        throw new AbortTxError(4001, `Bid must be >= ${minNext}`);
+      }
+
+      // 4. Resolve lot seller via kurasi_lot -> item.
+      const [lotRows] = await c.query(
+        `SELECT k.id_item, i.id_seller
+           FROM kurasi_lot k
+           JOIN item i ON i.id = k.id_item
+          WHERE k.id = ? FOR UPDATE`,
+        [sesi.id_kurasi_lot]
+      );
+      const lot = lotRows[0];
+      if (!lot) throw new AbortTxError(4041, 'Item not found');
+      if (Number(bidderId) === Number(lot.id_seller)) {
+        throw new AbortTxError(4003, 'Seller cannot bid on own lot');
+      }
+
+      // 5. Lock the bidding bidder and verify account status.
+      const [bRows] = await c.query(
+        'SELECT saldo_tersedia, saldo_tertahan, status_akun FROM bidder WHERE id = ? FOR UPDATE',
+        [bidderId]
+      );
+      const bidder = bRows[0];
+      if (!bidder) throw new AbortTxError(4042, 'Bidder not found');
+      if (String(bidder.status_akun || '').trim().toLowerCase() !== 'aktif') {
+        throw new AbortTxError(4003, 'Bidder account is not active');
+      }
+
+      // 6. Compute open-hold delta & pre-check free balance BEFORE releasing
+      //    previous winner's hold so a failed bid leaves all balances untouched.
+      const prevWinner = sesi.id_pemenang_sementara != null ? Number(sesi.id_pemenang_sementara) : 0;
+      const myHold = prevWinner === bidderId ? current : 0;
+      const delta = amt - myHold;
+      if (delta > 0 && Number(bidder.saldo_tersedia) < delta) {
+        throw new AbortTxError(4004, 'Insufficient wallet balance');
+      }
+
+      // 7. Release previous winner's full hold immediately when outbid.
+      if (prevWinner !== 0 && prevWinner !== bidderId) {
+        const [rel] = await c.query(
+          `UPDATE bidder
+              SET saldo_tersedia = saldo_tersedia + ?,
+                  saldo_tertahan = saldo_tertahan - ?
+            WHERE id = ? AND saldo_tertahan >= ?`,
+          [current, current, prevWinner, current]
+        );
+        if (!rel.affectedRows) {
+          throw new AbortTxError(4091, 'Previous winner escrow hold mismatch');
+        }
+        await c.query(
+          `INSERT INTO settlement_ledger (escrow_id, auction_id, user_id, delta, type)
+           VALUES (NULL, ?, ?, ?, 2)`,
+          [auctionId, prevWinner, current]
+        );
+      }
+
+      // 8. Hold new bidder's required delta (guarded against negative balance).
+      if (delta > 0) {
+        const [hold] = await c.query(
+          `UPDATE bidder
+              SET saldo_tersedia = saldo_tersedia - ?,
+                  saldo_tertahan = saldo_tertahan + ?
+            WHERE id = ? AND saldo_tersedia >= ?`,
+          [delta, delta, bidderId, delta]
+        );
+        if (!hold.affectedRows) {
+          throw new AbortTxError(4004, 'Insufficient wallet balance');
+        }
+        await c.query(
+          `INSERT INTO settlement_ledger (escrow_id, auction_id, user_id, delta, type)
+           VALUES (NULL, ?, ?, ?, 0)`,
+          [auctionId, bidderId, -delta]
+        );
+      }
+
+      // 9. Anti-snipe: extend waktu_selesai directly when inside the window.
+      const windowSec = Math.max(0, await getConfigNum(c, 'anti_snipe_window_sec', DEFAULT_ANTI_SNIPE_SEC));
+      let extendedUntil = null;
+      if (windowSec > 0 && nowMs + windowSec * 1000 >= selesaiMs) {
+        extendedUntil = msToDbTime(selesaiMs + windowSec * 1000);
+        await c.query(
+          'UPDATE sesi_lelang SET waktu_selesai = ? WHERE id = ?',
+          [extendedUntil, auctionId]
+        );
+      }
+
+      // 10. Update session & append to riwayat_bid audit log.
       await c.query(
-        `UPDATE users SET wallet_balance = wallet_balance - ? WHERE id = ?`,
-        [amt, bidderId]
+        `UPDATE sesi_lelang
+            SET harga_saat_ini = ?, id_pemenang_sementara = ?
+          WHERE id = ?`,
+        [amt, bidderId, auctionId]
       );
-      const escrowId = eIns[0].insertId;
+      const nowDb = msToDbTime(nowMs);
+      const [ins] = await c.query(
+        `INSERT INTO riwayat_bid (id_sesi_lelang, id_bidder, nominal_bid, waktu_bid)
+         VALUES (?, ?, ?, ?)`,
+        [auctionId, bidderId, amt, nowDb]
+      );
+      const newBidId = ins.insertId;
+
+      // 11. Outbid notification (WSS-only table).
+      if (prevWinner && prevWinner !== bidderId) {
+        await c.query(
+          `INSERT INTO notifications (user_id, auction_id, ntype, payload_json)
+           VALUES (?, ?, 'bid_outbid', ?)`,
+          [prevWinner, auctionId, JSON.stringify({
+            auction_id: auctionId,
+            new_bidder_id: bidderId,
+            new_amount: amt,
+            your_amount: current,
+          })]
+        );
+      }
+
+      // 12. Audit event log (WSS-only table).
       await c.query(
-        `INSERT INTO settlement_ledger (escrow_id, auction_id, user_id, delta, type)
-         VALUES (?, ?, ?, ?, 0)`,
-        [escrowId, auctionId, bidderId, -amt]
+        `INSERT INTO auction_events (auction_id, event_type, actor_id, prev_status, new_status, detail_json)
+         VALUES (?, 'bid', ?, ?, ?, ?)`,
+        [auctionId, bidderId, sesi.status_sesi, sesi.status_sesi,
+         JSON.stringify({
+           bid_id: newBidId,
+           amount: amt,
+           previous_winner: prevWinner || null,
+           extended_until: extendedUntil,
+         })]
       );
-    } else if (amt > existingHold) {
-      // Existing hold: top up only the delta.
-      const delta = cents(amt - existingHold);
-      await c.query(
-        `UPDATE users SET wallet_balance = wallet_balance - ? WHERE id = ?`,
-        [delta, bidderId]
-      );
-      await c.query(
-        `UPDATE escrow_accounts SET amount = ? WHERE auction_id = ? AND buyer_id = ? AND status = 0`,
-        [amt, auctionId, bidderId]
-      );
-      await c.query(
-        `INSERT INTO settlement_ledger (escrow_id, auction_id, user_id, delta, type)
-         SELECT id, ?, ?, ?, 0 FROM escrow_accounts
-          WHERE auction_id = ? AND buyer_id = ? AND status = 0`,
-        [auctionId, bidderId, -delta, auctionId, bidderId]
-      );
+
+      result = {
+        auctionId,
+        bidId: newBidId,
+        amount: amt,
+        highestBidderId: bidderId,
+        previousWinner: prevWinner || null,
+        extendedUntil,
+      };
+    });
+  } catch (e) {
+    if (e instanceof AbortTxError) {
+      return err(ws, id, e.code, e.message);
     }
+    throw e;
+  }
 
-    // 10. Outbid notification to previous highest bidder.
-    if (auction.highest_bidder && Number(auction.highest_bidder) !== Number(bidderId)) {
-      await c.query(
-        `INSERT INTO notifications (user_id, auction_id, ntype, payload_json)
-         VALUES (?, ?, 'bid_outbid', ?)`,
-        [auction.highest_bidder, auctionId,
-         JSON.stringify({ newBidderId: bidderId, newAmount: amt })]
-      );
-    }
-
-    // 11. Event log (carry the real prev_status for audit).
-    await c.query(
-      `INSERT INTO auction_events (auction_id, event_type, actor_id, prev_status, new_status, detail_json)
-       VALUES (?, 'bid', ?, ?, ?, ?)`,
-      [auctionId, bidderId, auction.status, auction.status,
-       JSON.stringify({ bidId: newBidId, amount: amt, extendedUntil })]
-    );
-
-    result = {
-      auctionId,
-      bidId: newBidId,
-      amount: amt,
-      highestBidderId: Number(bidderId),
-      extendedUntil: extendedUntil,
-      escrowId: ePre.length > 0
-        ? Number(ePre[0].id ?? 0) || undefined
-        : (eIns ? eIns[0].insertId : null),
-    };
-  });
-
-  if (result && result.err) return err(ws, id, result.err, result.msg);
   ok(ws, id, result);
-  // Push the new state to every watcher of this auction.
   ctx.engine && ctx.engine.pushAuctionState(ctx, auctionId);
 }
 
@@ -285,7 +314,7 @@ async function handlePing(ws, id) {
 }
 
 async function handleWatch(ws, id, payload, ctx) {
-  const auctionId = parsePosInt(payload.auctionId);
+  const auctionId = parsePosInt(payload.auctionId ?? payload.sesiId);
   const userId = parsePosInt(ctx && ctx.actorId);
   if (!userId) return err(ws, id, 4000, 'login required');
   if (!auctionId) return err(ws, id, 4000, 'valid auctionId required');
@@ -297,7 +326,7 @@ async function handleWatch(ws, id, payload, ctx) {
 }
 
 async function handleUnwatch(ws, id, payload, ctx) {
-  const auctionId = parsePosInt(payload.auctionId);
+  const auctionId = parsePosInt(payload.auctionId ?? payload.sesiId);
   const userId = parsePosInt(ctx && ctx.actorId);
   if (!userId) return err(ws, id, 4000, 'login required');
   if (!auctionId) return err(ws, id, 4000, 'valid auctionId required');
@@ -308,31 +337,40 @@ async function handleUnwatch(ws, id, payload, ctx) {
   ok(ws, id, { unwatched: true, auctionId });
 }
 
-async function handleBids(ws, id, payload, ctx) {
-  const auctionId = parsePosInt(payload.auctionId);
+async function handleBids(ws, id, payload) {
+  const auctionId = parsePosInt(payload.auctionId ?? payload.sesiId);
   if (!auctionId) return err(ws, id, 4000, 'valid auctionId required');
   const [rows] = await query(
-    `SELECT b.id, b.amount, b.status, b.created_at, u.username AS bidder_name
-       FROM bids b JOIN users u ON u.id = b.bidder_id
-      WHERE b.auction_id = ? AND b.status = 0
-      ORDER BY b.amount DESC LIMIT 50`,
+    `SELECT b.id, b.id_sesi_lelang, b.id_bidder, b.nominal_bid AS amount,
+            b.waktu_bid AS created_at, u.nama_bidder AS bidder_name
+       FROM riwayat_bid b
+       JOIN bidder u ON u.id = b.id_bidder
+      WHERE b.id_sesi_lelang = ?
+      ORDER BY b.id DESC
+      LIMIT 50`,
     [auctionId]
   );
   ok(ws, id, { bids: rows });
 }
 
-async function handleItem(ws, id, payload, ctx) {
+async function handleItem(ws, id, payload) {
   const itemId = parsePosInt(payload.itemId);
   if (!itemId) return err(ws, id, 4000, 'valid itemId required');
-  // Select item columns explicitly (not i.*) so the hidden
-  // reserve_price floor never reaches the client.
   const [iRows] = await query(
-    `SELECT i.id, i.seller_id, i.title, i.description, i.item_type,
-            i.media_url, i.starting_bid, i.min_increment, i.duration_sec,
-            i.anti_snipe_win, i.is_active, i.created_at,
-            a.id AS auction_id, a.status AS auction_status,
-            a.current_bid, a.highest_bidder, a.ends_at, a.extended_until
-       FROM items i LEFT JOIN auctions a ON a.item_id = i.id AND a.status IN (0,1,2)
+    `SELECT i.id, i.kode_item, i.id_seller, i.id_kategori, i.id_platform, i.id_rarity,
+            i.nama_item, i.harga_dasar, i.stok, i.status,
+            kat.nama_kategori, p.nama_platform, r.nama_rarity,
+            k.id AS id_kurasi_lot, k.status_kurasi, k.status_lot, k.catatan_kurator,
+            s.id AS auction_id, s.status_sesi AS auction_status,
+            s.harga_saat_ini AS current_bid, s.id_pemenang_sementara AS highest_bidder,
+            s.kelipatan_bid AS min_increment, s.waktu_mulai AS started_at,
+            s.waktu_selesai AS ends_at
+       FROM item i
+       LEFT JOIN kategori kat ON kat.id = i.id_kategori
+       LEFT JOIN platform p ON p.id = i.id_platform
+       LEFT JOIN rarity r ON r.id = i.id_rarity
+       LEFT JOIN kurasi_lot k ON k.id_item = i.id
+       LEFT JOIN sesi_lelang s ON s.id_kurasi_lot = k.id AND s.status_sesi IN ('Aktif', 'Menunggu')
       WHERE i.id = ?`,
     [itemId]
   );
@@ -346,7 +384,7 @@ async function handleItem(ws, id, payload, ctx) {
   ok(ws, id, { item });
 }
 
-async function handleListAuctions(ws, id, payload, ctx) {
+async function handleListAuctions(ws, id, payload) {
   const VALID = Object.values(AUCTION);
   const status = VALID.includes(payload.status) ? payload.status : AUCTION.ACTIVE;
   const limit = Math.min(
@@ -354,11 +392,18 @@ async function handleListAuctions(ws, id, payload, ctx) {
     200
   );
   const [rows] = await query(
-    `SELECT a.*, i.title AS item_title, i.item_type,
-            i.starting_bid, i.min_increment
-       FROM auctions a JOIN items i ON i.id = a.item_id
-      WHERE a.status = ?
-      ORDER BY a.ends_at ASC
+    `SELECT s.id, s.id_kurasi_lot, s.waktu_mulai, s.waktu_selesai,
+            s.kelipatan_bid, s.harga_saat_ini, s.id_pemenang_sementara, s.status_sesi,
+            i.id AS item_id, i.kode_item, i.id_seller, i.nama_item, i.harga_dasar,
+            kat.nama_kategori, p.nama_platform, r.nama_rarity
+       FROM sesi_lelang s
+       JOIN kurasi_lot k ON k.id = s.id_kurasi_lot
+       JOIN item i ON i.id = k.id_item
+       LEFT JOIN kategori kat ON kat.id = i.id_kategori
+       LEFT JOIN platform p ON p.id = i.id_platform
+       LEFT JOIN rarity r ON r.id = i.id_rarity
+      WHERE s.status_sesi = ?
+      ORDER BY s.waktu_selesai ASC
       LIMIT ?`,
     [status, limit]
   );
@@ -366,52 +411,69 @@ async function handleListAuctions(ws, id, payload, ctx) {
 }
 
 async function handleEscrowStatus(ws, id, payload, ctx) {
-  const auctionId = parsePosInt(payload.auctionId);
+  const auctionId = parsePosInt(payload.auctionId ?? payload.sesiId);
   const userId = parsePosInt(ctx && ctx.actorId);
   if (!auctionId) return err(ws, id, 4000, 'valid auctionId required');
   if (!userId) return err(ws, id, 4000, 'login required');
-  // Admins and the lot's seller may inspect all active escrows on the
-  // lot; buyers may inspect ONLY their own escrow row.
-  const [me] = await query('SELECT role FROM users WHERE id = ?', [userId]);
-  const isAdmin = !!(me[0] && me[0].role === 'admin');
-  let canSeeAll = isAdmin;
-  if (!canSeeAll) {
-    const [aRows] = await query('SELECT seller_id FROM auctions WHERE id = ?', [auctionId]);
-    if (aRows[0] && Number(aRows[0].seller_id) === userId) {
-      canSeeAll = true;
-    }
-  }
-  if (canSeeAll) {
-    const [escrows] = await query(
-      `SELECT e.id, e.auction_id, e.buyer_id, e.seller_id, e.amount, e.status,
-              e.locked_at, e.released_at,
-              u.username AS buyer_name, s.username AS seller_name
-         FROM escrow_accounts e
-         JOIN users u ON u.id = e.buyer_id
-         JOIN users s ON s.id = e.seller_id
-        WHERE e.auction_id = ? AND e.status = 0`,
-      [auctionId]
-    );
-    return ok(ws, id, { escrows });
-  }
-  const [participated] = await query(
-    `SELECT 1 FROM escrow_accounts WHERE auction_id = ? AND buyer_id = ? LIMIT 1`,
-    [auctionId, userId]
+
+  // Operator and admin may inspect any session's escrow; regular bidders
+  // may only inspect their own settled transaksi_escrow or live hold.
+  // (seller.id is a separate table namespace from bidder.id in alosaurus-db.)
+  const [me] = await query('SELECT role FROM bidder WHERE id = ?', [userId]);
+  const role = me[0] ? me[0].role : null;
+  const isPrivileged = role === 'admin' || role === 'operator';
+
+  const [settled] = await query(
+    `SELECT t.id, t.kode_transaksi, t.id_sesi_lelang, t.id_bidder,
+            t.id_metode_pembayaran, t.id_jenis_pajak, t.harga_terbentuk,
+            t.biaya_aplikasi, t.nominal_pajak, t.total_bayar_bidder,
+            t.dana_bersih_seller, t.waktu_transaksi, t.status_serah_terima,
+            t.catatan_transaksi, u.nama_bidder AS bidder_name
+       FROM transaksi_escrow t
+       JOIN bidder u ON u.id = t.id_bidder
+      WHERE t.id_sesi_lelang = ?
+      ORDER BY t.id DESC LIMIT 1`,
+    [auctionId]
   );
-  if (participated.length === 0) {
+
+  if (settled.length > 0) {
+    const t = settled[0];
+    if (!isPrivileged && Number(t.id_bidder) !== userId) {
+      return err(ws, id, 4003, 'Not authorized to inspect this escrow');
+    }
+    return ok(ws, id, { escrows: [t] });
+  }
+
+  // No settlement row yet: expose the live open hold on sesi_lelang.
+  const [sRows] = await query(
+    `SELECT s.id, s.harga_saat_ini, s.id_pemenang_sementara, s.status_sesi,
+            u.nama_bidder AS bidder_name
+       FROM sesi_lelang s
+       LEFT JOIN bidder u ON u.id = s.id_pemenang_sementara
+      WHERE s.id = ?`,
+    [auctionId]
+  );
+  if (!sRows[0]) return err(ws, id, 4040, 'Auction not found');
+  const s = sRows[0];
+  if (s.id_pemenang_sementara == null) {
+    if (!isPrivileged) {
+      return err(ws, id, 4003, 'Not authorized to inspect this escrow');
+    }
+    return ok(ws, id, { escrows: [] });
+  }
+  if (!isPrivileged && Number(s.id_pemenang_sementara) !== userId) {
     return err(ws, id, 4003, 'Not authorized to inspect this escrow');
   }
-  const [escrows] = await query(
-    `SELECT e.id, e.auction_id, e.buyer_id, e.seller_id, e.amount, e.status,
-            e.locked_at, e.released_at,
-            u.username AS buyer_name, s.username AS seller_name
-       FROM escrow_accounts e
-       JOIN users u ON u.id = e.buyer_id
-       JOIN users s ON s.id = e.seller_id
-      WHERE e.auction_id = ? AND e.status = 0 AND e.buyer_id = ?`,
-    [auctionId, userId]
-  );
-  ok(ws, id, { escrows });
+  ok(ws, id, {
+    escrows: [{
+      id: null,
+      id_sesi_lelang: s.id,
+      id_bidder: Number(s.id_pemenang_sementara),
+      bidder_name: s.bidder_name,
+      amount: Number(s.harga_saat_ini),
+      status: 'holding',
+    }],
+  });
 }
 
 async function handleNotifyRead(ws, id, payload, ctx) {

@@ -2,16 +2,17 @@
  * auctionEngine.js — realtime 1s countdown loop, anti-sniping,
  * and auto-escrow settlement.
  *
- * One timer per active auction. No global loop: each lot gets its
- * own `setInterval` bound to its ends_at, so a slow lot never delays
- * a fast one.
+ * Aligned with the canonical alosaurus-db schema & Go backend:
+ *   - Sessions live in sesi_lelang ('Menunggu' | 'Aktif' | 'Selesai' | 'Dibatalkan').
+ *   - Active winner hold lives in bidder.saldo_tertahan (= harga_saat_ini).
+ *   - Settlement writes one row to transaksi_escrow using jenis_pajak &
+ *     metode_pembayaran (matching internal/service/fees.go).
  *
  * Concurrency:
  *   - tick() holds a per-auction "running" flag so a slow tick can
  *     never overlap with the next 1s tick for the same lot.
- *   - settleEscrow / settleExpired lock the auction row FOR UPDATE
- *     and only proceed if status is still ACTIVE/SNIPE_HOLD, so a
- *     late placeBid can't race the settlement and settle twice.
+ *   - settleEscrow / settleExpired / releaseEscrow lock sesi_lelang
+ *     FOR UPDATE and guard on status_sesi === 'Aktif' and waktu_selesai.
  */
 'use strict';
 
@@ -19,14 +20,27 @@ const { query, tx } = require('./db');
 const { AUCTION, broadcastToUser } = require('./handlers');
 const { dbTimeToMs, msToDbTime } = require('./timeutil');
 
-/**
- * Parse a DB timestamp to epoch ms. See timeutil.js for the rules:
- * 'YYYY-MM-DD HH:MM:SS' is read as Asia/Jakarta (+07:00); ISO-8601
- * offsets are respected.
- */
-function parseDbTime(v) { return dbTimeToMs(v); }
+const DEFAULT_PLATFORM_FEE_PCT = (() => {
+  const n = Number(process.env.PLATFORM_FEE_PCT);
+  return Number.isFinite(n) && n >= 0 && n < 1 ? n : 0.05;
+})();
+const DEFAULT_TAX_ID = Math.max(1, Math.trunc(Number(process.env.DEFAULT_TAX_ID) || 3));
+const DEFAULT_METODE_ID = Math.max(1, Math.trunc(Number(process.env.DEFAULT_METODE_ID) || 1));
 
+function parseDbTime(v) { return dbTimeToMs(v); }
 function msToDb(ms) { return msToDbTime(ms); }
+
+/** Half-away-from-zero rounding matching Go's math.Round for non-negative values. */
+function roundHalfUp(n) {
+  return Math.floor(n + 0.5);
+}
+
+function formatCompactTimestamp(ms) {
+  const d = new Date(ms + 7 * 60 * 60 * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}${p(d.getUTCMonth() + 1)}${p(d.getUTCDate())}` +
+         `${p(d.getUTCHours())}${p(d.getUTCMinutes())}${p(d.getUTCSeconds())}`;
+}
 
 async function getConfig(conn, key, fallback) {
   const [rows] = await conn.query(
@@ -36,36 +50,66 @@ async function getConfig(conn, key, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+async function loadTaxRule(conn, taxId = DEFAULT_TAX_ID, metodeId = DEFAULT_METODE_ID) {
+  const [rows] = await conn.query(
+    `SELECT j.id AS pajak_id, j.persentase_tarif, j.dasar_pengenaan,
+            m.id AS metode_id, m.biaya_layanan_tetap
+       FROM jenis_pajak j
+       JOIN metode_pembayaran m ON m.id = ?
+      WHERE j.id = ? AND j.status = 'Aktif' AND m.status = 'Aktif'`,
+    [metodeId, taxId]
+  );
+  if (!rows[0]) {
+    throw new Error(`active tax/payment rule ${taxId}/${metodeId} not found`);
+  }
+  return {
+    pajakId: Number(rows[0].pajak_id),
+    metodeId: Number(rows[0].metode_id),
+    persentaseTarif: Number(rows[0].persentase_tarif) / 100,
+    dasarPengenaan: String(rows[0].dasar_pengenaan),
+    biayaLayanan: Number(rows[0].biaya_layanan_tetap),
+  };
+}
+
+/**
+ * Compute settlement figures (mirrors alosaurus-application-tier internal/service/fees.go).
+ */
+function computeFees(harga, platformFeePct, rule) {
+  const biayaAplikasi = roundHalfUp(harga * platformFeePct);
+  const objek = rule.dasarPengenaan === 'biaya_aplikasi' ? biayaAplikasi : harga;
+  const nominalPajak = roundHalfUp(objek * rule.persentaseTarif);
+  return {
+    biayaAplikasi,
+    nominalPajak,
+    totalBayarBidder: harga + nominalPajak + rule.biayaLayanan,
+    danaBersihSeller: harga - biayaAplikasi,
+  };
+}
+
 function createEngine(deps) {
   const { userRegistry, log } = deps;
   /** @type {Map<number, NodeJS.Timeout>} */
   const timers = new Map();
   /** @type {Map<number, NodeJS.Timeout>} */
   const graceTimers = new Map();
-  /** @type {Set<number>} — auction ids whose tick is in flight. */
+  /** @type {Set<number>} */
   const runningTicks = new Set();
 
-  function scheduleGrace(auctionId, winnerId, sellerId, amount, staleClosed, graceMs) {
+  function scheduleGrace(auctionId, winnerId, amount, graceMs) {
     const prev = graceTimers.get(auctionId);
     if (prev) { clearTimeout(prev); graceTimers.delete(auctionId); }
     const g = setTimeout(() => {
       graceTimers.delete(auctionId);
-      releaseEscrow(auctionId, winnerId, sellerId, amount, staleClosed)
+      releaseEscrow(auctionId, winnerId, amount)
         .catch((e) => log.error(`engine: releaseEscrow ${auctionId}`, e.message));
     }, graceMs);
     g.unref();
     graceTimers.set(auctionId, g);
   }
 
-  /**
-   * Register an auction for 1s ticking.
-   * Skips if already tracked.
-   */
   function track(auctionId) {
     if (timers.has(auctionId)) return;
     const timer = setInterval(() => {
-      // Overlap guard: skip the tick if the previous one is still
-      // in flight (e.g. DB was slow). The next 1s interval retries.
       if (runningTicks.has(auctionId)) return;
       runningTicks.add(auctionId);
       tick(auctionId).catch((e) => {
@@ -74,404 +118,260 @@ function createEngine(deps) {
     }, 1000);
     timer.unref();
     timers.set(auctionId, timer);
-    log.info(`engine: tracking auction ${auctionId}`);
+    log.info(`engine: tracking session ${auctionId}`);
   }
 
-  /**
-   * One second tick for a single auction.
-   * Reads the current row (not cached) so external DB changes
-   * (e.g. a bid handler that extended the timer) are respected.
-   */
   async function tick(auctionId) {
     const [rows] = await query(
-      `SELECT a.*, i.anti_snipe_win, i.min_increment, i.starting_bid,
-              i.reserve_price
-         FROM auctions a JOIN items i ON i.id = a.item_id
-        WHERE a.id = ? AND a.status IN (?, ?)`,
-      [auctionId, AUCTION.ACTIVE, AUCTION.SNIPE_HOLD]
+      `SELECT id, waktu_selesai, harga_saat_ini, id_pemenang_sementara, status_sesi
+         FROM sesi_lelang
+        WHERE id = ? AND status_sesi = ?`,
+      [auctionId, AUCTION.ACTIVE]
     );
-    const auction = rows[0];
-    if (!auction) {
-      // Auction was settled or cancelled out of band.
+    const sesi = rows[0];
+    if (!sesi) {
       untrack(auctionId);
       return;
     }
 
-    const now = Date.now();
-    const endsAt = dbTimeToMs(auction.ends_at) ?? 0;
-    const extendedUntil = auction.extended_until
-      ? (dbTimeToMs(auction.extended_until) || 0)
-      : 0;
-
-    // Effective end = the later of ends_at and extended_until.
-    const effectiveEnd = Math.max(endsAt, extendedUntil);
-    const remainingMs = effectiveEnd - now;
-
-    if (remainingMs > 0) {
-      // Still live. If a snipe extension has lapsed, drop SNIPE_HOLD.
-      if (auction.status === AUCTION.SNIPE_HOLD) {
-        const [res] = await query(
-          `UPDATE auctions SET status = ?
-            WHERE id = ? AND status = ?`,
-          [AUCTION.ACTIVE, auctionId, AUCTION.SNIPE_HOLD]
-        );
-        // query() returns [okPacket, fields] for non-SELECT.
-        if (res.affectedRows > 0)
-          log.info(`engine: auction ${auctionId} SNIPE_HOLD -> ACTIVE`);
-      }
+    const endsAt = dbTimeToMs(sesi.waktu_selesai) ?? 0;
+    if (endsAt - Date.now() > 0) {
       return;
     }
 
-    // --- Time is up. Decide final state. ---
-    if (auction.highest_bidder == null) {
+    if (sesi.id_pemenang_sementara == null) {
       await settleExpired(auctionId);
     } else {
-      await settleEscrow(auctionId, auction);
+      await settleEscrow(auctionId, sesi);
     }
   }
 
   /**
-   * No-bid path: mark EXPIRED, release any partial holds.
-   * Locks the row and guards on status so a concurrent placeBid or
-   * a duplicate tick cannot double-settle.
+   * No-bid path: mark sesi_lelang as 'Dibatalkan'.
    */
   async function settleExpired(auctionId) {
     let settled = false;
     await tx(async (c) => {
-      // Lock the row; only proceed if still live, still unbid, and truly expired.
-      const [aRows] = await c.query(
-        'SELECT status, highest_bidder, ends_at, extended_until FROM auctions WHERE id = ? FOR UPDATE',
+      const [sRows] = await c.query(
+        `SELECT status_sesi, id_pemenang_sementara, waktu_selesai
+           FROM sesi_lelang WHERE id = ? FOR UPDATE`,
         [auctionId]
       );
-      const a = aRows[0];
-      if (!a || (a.status !== AUCTION.ACTIVE && a.status !== AUCTION.SNIPE_HOLD))
-        return; // somebody already settled/changed it
-      if (a.highest_bidder != null)
-        return; // a concurrent bid landed before the lock
-      const effectiveEnd = Math.max(
-        dbTimeToMs(a.ends_at) ?? 0,
-        a.extended_until ? (dbTimeToMs(a.extended_until) || 0) : 0
-      );
-      if (effectiveEnd > Date.now())
-        return; // clock was extended before the lock
-      const prevStatus = a.status; // capture BEFORE the UPDATE below
+      const s = sRows[0];
+      if (!s || s.status_sesi !== AUCTION.ACTIVE) return;
+      if (s.id_pemenang_sementara != null) return;
+      const endsMs = dbTimeToMs(s.waktu_selesai) ?? 0;
+      if (endsMs > Date.now()) return;
 
       await c.query(
-        `UPDATE auctions SET status = ?, settled_at = NOW() WHERE id = ?`,
-        [AUCTION.EXPIRED, auctionId]
+        `UPDATE sesi_lelang SET status_sesi = ? WHERE id = ?`,
+        [AUCTION.CANCELLED, auctionId]
       );
-
-      // Refund every active escrow hold on this lot (ordered by buyer_id to avoid InnoDB deadlocks).
-      const [holds] = await c.query(
-        `SELECT id, buyer_id, amount FROM escrow_accounts
-          WHERE auction_id = ? AND status = 0
-          ORDER BY buyer_id ASC`,
-        [auctionId]
-      );
-      for (const h of holds) {
-        await c.query(
-          `UPDATE users SET wallet_balance = wallet_balance + ? WHERE id = ?`,
-          [h.amount, h.buyer_id]
-        );
-        await c.query(
-          `UPDATE escrow_accounts SET status = 2, released_at = NOW() WHERE id = ?`,
-          [h.id]
-        );
-        await c.query(
-          `INSERT INTO settlement_ledger (escrow_id, auction_id, user_id, delta, type)
-           VALUES (?, ?, ?, ?, 2)`,
-          [h.id, auctionId, h.buyer_id, Number(h.amount)]
-        );
-        await c.query(
-          `INSERT INTO notifications (user_id, auction_id, ntype, payload_json)
-           VALUES (?, ?, 'escrow_refunded', ?)`,
-          [h.buyer_id, auctionId, JSON.stringify({ reason: 'expired_no_bids' })]
-        );
-      }
-
       await c.query(
         `INSERT INTO auction_events
            (auction_id, event_type, actor_id, prev_status, new_status, detail_json)
          VALUES (?, 'expired', NULL, ?, ?, ?)`,
-        [auctionId, prevStatus, AUCTION.EXPIRED,
-         JSON.stringify({ refunded: holds.length })]
+        [auctionId, s.status_sesi, AUCTION.CANCELLED, JSON.stringify({ reason: 'dibatalkan-no-winner' })]
       );
       settled = true;
     });
     if (settled) {
       untrack(auctionId);
-      log.info(`engine: auction ${auctionId} EXPIRED, holds refunded`);
+      log.info(`engine: session ${auctionId} Dibatalkan (no winner)`);
     }
   }
 
   /**
-   * Winner path: transition ACTIVE -> ESCROW -> SETTLED.
-   *
-   * Applies the settlement_grace window: after the clock runs out,
-   * the lot sits in ESCROW for SETTLEMENT_GRACE seconds before the
-   * winner's hold is released to the seller. This gives the parties
-   * a short dispute window. The winner's funds are already held in
-   * escrow (written by placeBid); only the release is delayed.
+   * Winner path: settle sesi_lelang into transaksi_escrow.
+   * Respects settlement_grace_sec (from system_config); when 0, settles
+   * immediately in the same transaction; otherwise defers finalisation
+   * via a grace timer.
    */
-  async function settleEscrow(auctionId, auction) {
-    let winnerId = auction && auction.highest_bidder != null ? Number(auction.highest_bidder) : 0;
-    let sellerId = auction && auction.seller_id != null ? Number(auction.seller_id) : 0;
-
+  async function settleEscrow(auctionId) {
+    let winnerId = 0;
     let amount = 0;
-    let staleClosed = 0;
-    let applied = false;
-    let sold = false; // true only on the winner-credited path
+    let sold = false;
     let graceMs = 0;
 
     const grace = await tx(async (c) => {
-      // Re-read the row under lock; only settle if still live, still
-      // has a bidder, and effectiveEnd has genuinely elapsed.
-      const [aRows] = await c.query(
-        `SELECT a.*, i.reserve_price FROM auctions a
-           JOIN items i ON i.id = a.item_id
-          WHERE a.id = ? FOR UPDATE`,
+      const [sRows] = await c.query(
+        `SELECT id, status_sesi, id_pemenang_sementara, harga_saat_ini, waktu_selesai
+           FROM sesi_lelang WHERE id = ? FOR UPDATE`,
         [auctionId]
       );
-      const cur = aRows[0];
-      if (!cur) return 0;
-      const status = cur.status;
-      if (status !== AUCTION.ACTIVE && status !== AUCTION.SNIPE_HOLD)
-        return 0; // already settled or expired elsewhere
-      if (cur.highest_bidder == null)
-        return 0; // no valid winner on locked row
-      const effectiveEnd = Math.max(
-        dbTimeToMs(cur.ends_at) ?? 0,
-        cur.extended_until ? (dbTimeToMs(cur.extended_until) || 0) : 0
+      const cur = sRows[0];
+      if (!cur || cur.status_sesi !== AUCTION.ACTIVE) return 0;
+      if (cur.id_pemenang_sementara == null) return 0;
+      const endsMs = dbTimeToMs(cur.waktu_selesai) ?? 0;
+      if (endsMs > Date.now()) return 0;
+
+      // Idempotency: if transaksi_escrow already exists, just mark Selesai.
+      const [existing] = await c.query(
+        `SELECT id FROM transaksi_escrow WHERE id_sesi_lelang = ? LIMIT 1`,
+        [auctionId]
       );
-      if (effectiveEnd > Date.now())
-        return 0; // anti-snipe extension landed before the lock
-
-      // Always trust the locked row's winner/seller, never the stale snapshot.
-      winnerId = Number(cur.highest_bidder);
-      sellerId = Number(cur.seller_id);
-      amount = Math.round(Number(cur.current_bid) * 100) / 100;
-      const reserve = cur.reserve_price != null ? Math.round(Number(cur.reserve_price) * 100) / 100 : null;
-
-      // If the final bid is below a set reserve price, the lot does
-      // not sell: expire it and refund all holds instead.
-      if (reserve != null && amount < reserve) {
-        await c.query(
-          `UPDATE auctions SET status = ?, settled_at = NOW() WHERE id = ?`,
-          [AUCTION.EXPIRED, auctionId]
-        );
-        const [holds] = await c.query(
-          `SELECT id, buyer_id, amount FROM escrow_accounts
-            WHERE auction_id = ? AND status = 0
-            ORDER BY buyer_id ASC`, [auctionId]);
-        for (const h of holds) {
-          await c.query(
-            `UPDATE users SET wallet_balance = wallet_balance + ? WHERE id = ?`,
-            [h.amount, h.buyer_id]);
-          await c.query(
-            `UPDATE escrow_accounts SET status = 2, released_at = NOW() WHERE id = ?`,
-            [h.id]);
-          await c.query(
-            `INSERT INTO settlement_ledger (escrow_id, auction_id, user_id, delta, type)
-             VALUES (?, ?, ?, ?, 2)`,
-            [h.id, auctionId, h.buyer_id, Number(h.amount)]);
-          // Notify each refunded bidder (mirrors settleExpired).
-          await c.query(
-            `INSERT INTO notifications (user_id, auction_id, ntype, payload_json)
-             VALUES (?, ?, 'escrow_refunded', ?)`,
-            [h.buyer_id, auctionId,
-             JSON.stringify({ reason: 'below_reserve', amount: Number(h.amount) })]);
-        }
-        await c.query(
-          `INSERT INTO notifications (user_id, auction_id, ntype, payload_json)
-           VALUES (?, ?, 'lost', ?)`,
-          [winnerId, auctionId, JSON.stringify({ reason: 'below_reserve', amount })]);
-        await c.query(
-          `INSERT INTO auction_events
-             (auction_id, event_type, actor_id, prev_status, new_status, detail_json)
-           VALUES (?, 'expired', ?, ?, ?, ?)`,
-          [auctionId, winnerId, status, AUCTION.EXPIRED,
-           JSON.stringify({ reason: 'below_reserve', amount, reserve })]);
-        applied = true;
-        // sold stays false: no broadcast, lot went below reserve.
+      if (existing.length > 0) {
+        await c.query(`UPDATE sesi_lelang SET status_sesi = ? WHERE id = ?`, [AUCTION.SETTLED, auctionId]);
         return 0;
       }
 
-      // 1. Move to ESCROW; the winner's funds stay held in escrow
-      //    until the grace window below elapses, so a dispute can
-      //    still be raised before the sale is finalised.
-      await c.query(
-        `UPDATE auctions SET status = ?, escrow_ref = ? WHERE id = ?`,
-        [AUCTION.ESCROW, `esc-${auctionId}-${Date.now()}`, auctionId]
-      );
+      winnerId = Number(cur.id_pemenang_sementara);
+      amount = Number(cur.harga_saat_ini);
 
-      // 2. Refund every non-winner hold immediately (they lost at
-      //    the close regardless of the grace window).
-      const [stale] = await c.query(
-        `SELECT id, buyer_id, amount FROM escrow_accounts
-          WHERE auction_id = ? AND status = 0 AND buyer_id != ?
-          ORDER BY buyer_id ASC`,
-        [auctionId, winnerId]
-      );
-      for (const s of stale) {
-        await c.query(
-          `UPDATE users SET wallet_balance = wallet_balance + ? WHERE id = ?`,
-          [s.amount, s.buyer_id]
-        );
-        await c.query(
-          `UPDATE escrow_accounts SET status = 2, released_at = NOW() WHERE id = ?`,
-          [s.id]
-        );
-        await c.query(
-          `INSERT INTO settlement_ledger (escrow_id, auction_id, user_id, delta, type)
-           VALUES (?, ?, ?, ?, 2)`,
-          [s.id, auctionId, s.buyer_id, Number(s.amount)]
-        );
-        await c.query(
-          `INSERT INTO notifications (user_id, auction_id, ntype, payload_json)
-           VALUES (?, ?, 'escrow_refunded', ?)`,
-          [s.buyer_id, auctionId, JSON.stringify({ reason: 'outbid_settled' })]
-        );
-      }
-      staleClosed = stale.length;
-
-      // 3. escrow_opened event: the winner's hold is now locked in.
-      await c.query(
-        `INSERT INTO notifications (user_id, auction_id, ntype, payload_json)
-         VALUES (?, ?, 'escrow_opened', ?)`,
-        [winnerId, auctionId, JSON.stringify({ amount })]
-      );
-      await c.query(
-        `INSERT INTO auction_events
-           (auction_id, event_type, actor_id, prev_status, new_status, detail_json)
-         VALUES (?, 'escrow_opened', ?, ?, ?, ?)`,
-        [auctionId, winnerId, status, AUCTION.ESCROW,
-         JSON.stringify({ winnerId, amount, staleClosed })]
-      );
-
-      // 4. Grace window: settle now when 0, otherwise defer the
-      //    winner's release until releaseEscrow() fires (below).
       const graceSec = await getConfig(c, 'settlement_grace_sec', 0);
       if (graceSec <= 0) {
-        await finalizeSettlement(c, auctionId, winnerId, sellerId,
-          amount, status, staleClosed);
-        sold = true; // winner credited inside this tx
+        await finalizeSettlement(c, auctionId, winnerId, amount, cur.status_sesi);
+        sold = true;
         return 0;
       }
-      return graceSec * 1000; // caller schedules releaseEscrow()
+      return graceSec * 1000;
     });
 
-    // tx() returns fn's return value: 0 (settled/expired in-transaction
-    // or lost the race) or graceSec*1000 (winner's release is deferred).
     graceMs = grace;
-
-    if (!applied && !sold && graceMs === 0) return; // lost the race
-
     if (graceMs > 0) {
-      // Stop the 1s tick BEFORE installing the grace timer.
       untrack(auctionId);
-      scheduleGrace(auctionId, winnerId, sellerId, amount, staleClosed, graceMs);
-      log.info(`engine: auction ${auctionId} ESCROW, releasing in ${graceMs}ms`);
+      scheduleGrace(auctionId, winnerId, amount, graceMs);
+      log.info(`engine: session ${auctionId} awaiting grace (${graceMs}ms)`);
       return;
     }
 
-    // graceMs === 0: finalise happened inside the tx above.
-    if (!applied && !sold) return;
+    if (!sold) return;
     untrack(auctionId);
-    log.info(`engine: auction ${auctionId} ${sold ? 'SETTLED' : 'EXPIRED (below reserve)'} -> ${winnerId} @ ${amount}`);
-
-    if (sold) {
-      broadcastToUser(userRegistry, winnerId, 'won',
-        { auctionId, amount, sellerId });
-      broadcastToUser(userRegistry, sellerId, 'sold',
-        { auctionId, buyerId: winnerId, amount });
-    } else {
-      broadcastToUser(userRegistry, winnerId, 'lost',
-        { auctionId, reason: 'below_reserve', amount });
-    }
+    log.info(`engine: session ${auctionId} Selesai -> bidder ${winnerId} @ ${amount}`);
+    broadcastToUser(userRegistry, winnerId, 'won', { auctionId, amount });
   }
 
   /**
-   * Final credit: move the winner's held funds to the seller, close
-   * the lot, notify both parties. Shared by the immediate path
-   * (grace = 0, called inside the settleEscrow tx) and the deferred
-   * path (releaseEscrow, called after the grace timer fires).
+   * Final settlement write (shared by immediate settleEscrow and deferred releaseEscrow).
    */
-  async function finalizeSettlement(c, auctionId, winnerId, sellerId,
-                                    amount, prevStatus, staleClosed) {
-    const [winnerHold] = await c.query(
-      `SELECT id FROM escrow_accounts
-        WHERE auction_id = ? AND buyer_id = ? AND status = 0`,
-      [auctionId, winnerId]
+  async function finalizeSettlement(c, auctionId, winnerId, harga, prevStatus) {
+    // Lock winner row so saldo_tertahan / saldo_tersedia changes stay atomic.
+    const [bRows] = await c.query(
+      'SELECT id, saldo_tersedia, saldo_tertahan FROM bidder WHERE id = ? FOR UPDATE',
+      [winnerId]
     );
-    if (winnerHold[0]) {
-      await c.query(
-        `UPDATE users SET wallet_balance = wallet_balance + ? WHERE id = ?`,
-        [amount, sellerId]
+    if (!bRows[0]) throw new Error(`winner bidder ${winnerId} not found`);
+
+    const rule = await loadTaxRule(c);
+    const fees = computeFees(harga, DEFAULT_PLATFORM_FEE_PCT, rule);
+
+    // Close winner's open hold (= harga_terbentuk) out of saldo_tertahan.
+    if (harga > 0) {
+      const [rel] = await c.query(
+        `UPDATE bidder
+            SET saldo_tertahan = saldo_tertahan - ?
+          WHERE id = ? AND saldo_tertahan >= ?`,
+        [harga, winnerId, harga]
       );
-      await c.query(
-        `UPDATE escrow_accounts SET status = 1, released_at = NOW() WHERE id = ?`,
-        [winnerHold[0].id]
-      );
-      await c.query(
-        `INSERT INTO settlement_ledger (escrow_id, auction_id, user_id, delta, type)
-         VALUES (?, ?, ?, ?, 1)`,
-        [winnerHold[0].id, auctionId, sellerId, amount]
-      );
+      if (!rel.affectedRows) {
+        throw new Error(`winner ${winnerId} holds less than final price ${harga}`);
+      }
     }
+
+    // Collect tax + payment service fee from free balance; record pending note if short.
+    const addon = fees.nominalPajak + rule.biayaLayanan;
+    let catatan = 'Pelunasan via saldo tertahan; menunggu konfirmasi serah terima aset';
+    if (addon > 0) {
+      const [chg] = await c.query(
+        `UPDATE bidder
+            SET saldo_tersedia = saldo_tersedia - ?
+          WHERE id = ? AND saldo_tersedia >= ?`,
+        [addon, winnerId, addon]
+      );
+      if (!chg.affectedRows) {
+        catatan = `Pelunasan pajak+layanan Rp${addon} tertunda; saldo bidder ${winnerId} tidak cukup`;
+      }
+    }
+
+    const nowMs = Date.now();
+    const waktuDb = msToDbTime(nowMs);
+    const kodeTrx = `ALO-TRX-${formatCompactTimestamp(nowMs)}-${auctionId}`;
+    const [trxIns] = await c.query(
+      `INSERT INTO transaksi_escrow (
+          kode_transaksi, id_sesi_lelang, id_bidder, id_metode_pembayaran,
+          id_jenis_pajak, harga_terbentuk, biaya_aplikasi, nominal_pajak,
+          total_bayar_bidder, dana_bersih_seller, waktu_transaksi,
+          status_serah_terima, catatan_transaksi
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Menunggu Serah Terima Aset', ?)`,
+      [
+        kodeTrx, auctionId, winnerId, rule.metodeId, rule.pajakId,
+        harga, fees.biayaAplikasi, fees.nominalPajak,
+        fees.totalBayarBidder, fees.danaBersihSeller, waktuDb, catatan,
+      ]
+    );
+    const trxId = trxIns.insertId;
+
     await c.query(
-      `UPDATE auctions SET status = ?, settled_at = NOW() WHERE id = ?`,
+      `UPDATE sesi_lelang SET status_sesi = ? WHERE id = ?`,
       [AUCTION.SETTLED, auctionId]
+    );
+
+    // WSS-only audit/notification tables.
+    await c.query(
+      `INSERT INTO settlement_ledger (escrow_id, auction_id, user_id, delta, type, ref)
+       VALUES (?, ?, ?, ?, 1, ?)`,
+      [trxId, auctionId, winnerId, -harga, kodeTrx]
     );
     await c.query(
       `INSERT INTO notifications (user_id, auction_id, ntype, payload_json)
        VALUES (?, ?, 'won', ?)`,
-      [winnerId, auctionId, JSON.stringify({ amount })]
-    );
-    await c.query(
-      `INSERT INTO notifications (user_id, auction_id, ntype, payload_json)
-       VALUES (?, ?, 'escrow_released', ?)`,
-      [sellerId, auctionId, JSON.stringify({ winnerId, amount })]
+      [winnerId, auctionId, JSON.stringify({
+        auction_id: auctionId,
+        amount: harga,
+        transaksi_id: trxId,
+        kode_transaksi: kodeTrx,
+      })]
     );
     await c.query(
       `INSERT INTO auction_events
          (auction_id, event_type, actor_id, prev_status, new_status, detail_json)
        VALUES (?, 'settled', ?, ?, ?, ?)`,
       [auctionId, winnerId, prevStatus, AUCTION.SETTLED,
-       JSON.stringify({ winnerId, sellerId, amount, staleClosed })]
+       JSON.stringify({
+         winner_id: winnerId,
+         amount: harga,
+         transaksi_id: trxId,
+         kode_transaksi: kodeTrx,
+       })]
     );
+
+    return { trxId, kodeTrx, fees };
   }
 
   /**
-   * Deferred settlement: run after settlement_grace_sec elapses.
-   * Re-locks the row and refuses to run if the lot was cancelled /
-   * refunded out of band during the grace window.
+   * Deferred settlement executed after settlement_grace_sec elapses.
    */
-  async function releaseEscrow(auctionId, winnerId, sellerId, amount, staleClosed) {
+  async function releaseEscrow(auctionId, winnerId, amount) {
     let settled = false;
     let settledWinnerId = winnerId;
-    let settledSellerId = sellerId;
     let settledAmount = amount;
     await tx(async (c) => {
       const [rows] = await c.query(
-        'SELECT status, current_bid, highest_bidder, seller_id FROM auctions WHERE id = ? FOR UPDATE',
+        `SELECT status_sesi, harga_saat_ini, id_pemenang_sementara, waktu_selesai
+           FROM sesi_lelang WHERE id = ? FOR UPDATE`,
         [auctionId]
       );
-      const a = rows[0];
-      if (!a || a.status !== AUCTION.ESCROW || a.highest_bidder == null) return; // cancelled / settled elsewhere
-      settledWinnerId = Number(a.highest_bidder);
-      settledSellerId = Number(a.seller_id);
-      settledAmount = Number(a.current_bid);
-      await finalizeSettlement(c, auctionId, settledWinnerId, settledSellerId,
-        settledAmount, AUCTION.ESCROW, staleClosed);
+      const s = rows[0];
+      if (!s || s.status_sesi !== AUCTION.ACTIVE || s.id_pemenang_sementara == null) return;
+      const endsMs = dbTimeToMs(s.waktu_selesai) ?? 0;
+      if (endsMs > Date.now()) return;
+
+      const [existing] = await c.query(
+        `SELECT id FROM transaksi_escrow WHERE id_sesi_lelang = ? LIMIT 1`,
+        [auctionId]
+      );
+      if (existing.length > 0) return;
+
+      settledWinnerId = Number(s.id_pemenang_sementara);
+      settledAmount = Number(s.harga_saat_ini);
+      await finalizeSettlement(c, auctionId, settledWinnerId, settledAmount, s.status_sesi);
       settled = true;
     });
     if (!settled) return;
     untrack(auctionId);
-    log.info(`engine: auction ${auctionId} SETTLED (after grace) -> ${settledWinnerId} @ ${settledAmount}`);
+    log.info(`engine: session ${auctionId} Selesai (after grace) -> bidder ${settledWinnerId} @ ${settledAmount}`);
     broadcastToUser(userRegistry, settledWinnerId, 'won',
-      { auctionId, amount: settledAmount, sellerId: settledSellerId });
-    broadcastToUser(userRegistry, settledSellerId, 'sold',
-      { auctionId, buyerId: settledWinnerId, amount: settledAmount });
+      { auctionId, amount: settledAmount });
   }
 
   function untrack(auctionId) {
@@ -479,21 +379,19 @@ function createEngine(deps) {
     if (t) { clearInterval(t); timers.delete(auctionId); }
   }
 
-  /**
-   * Push a fresh auction snapshot to all watchers of this lot.
-   * Called after every successful bid.
-   */
   async function pushAuctionState(ctx, auctionId) {
     try {
       const [rows] = await query(
-        `SELECT a.id, a.current_bid, a.highest_bidder, a.status, a.ends_at,
-                a.extended_until, i.title AS item_title
-           FROM auctions a JOIN items i ON i.id = a.item_id
-          WHERE a.id = ?`,
+        `SELECT s.id, s.harga_saat_ini, s.id_pemenang_sementara, s.status_sesi,
+                s.waktu_selesai, i.nama_item AS item_title
+           FROM sesi_lelang s
+           JOIN kurasi_lot k ON k.id = s.id_kurasi_lot
+           JOIN item i ON i.id = k.id_item
+          WHERE s.id = ?`,
         [auctionId]
       );
-      const a = rows[0];
-      if (!a) return;
+      const s = rows[0];
+      if (!s) return;
 
       const [watchers] = await query(
         `SELECT user_id FROM auction_watchers WHERE auction_id = ?`,
@@ -501,12 +399,11 @@ function createEngine(deps) {
       );
       const payload = {
         auctionId,
-        currentBid: Number(a.current_bid),
-        highestBidderId: a.highest_bidder ? Number(a.highest_bidder) : null,
-        status: a.status,
-        endsAt: a.ends_at,
-        extendedUntil: a.extended_until,
-        itemTitle: a.item_title,
+        currentBid: Number(s.harga_saat_ini),
+        highestBidderId: s.id_pemenang_sementara != null ? Number(s.id_pemenang_sementara) : null,
+        status: s.status_sesi,
+        endsAt: s.waktu_selesai,
+        itemTitle: s.item_title,
       };
       for (const w of watchers) {
         broadcastToUser(userRegistry, Number(w.user_id), 'auction_state', payload);
@@ -516,53 +413,19 @@ function createEngine(deps) {
     }
   }
 
-  /**
-   * Boot: pick up every live / in-grace auction and start its timer.
-   * Called from server.js on startup AND after any new auction is
-   * created while the server is running.
-   *
-   * ESCROW lots (winner held, awaiting the grace window) are
-   * re-scheduled with a fresh releaseEscrow() timer so a restart
-   * does not leave the lot stuck forever.
-   */
   async function recover() {
     const [live] = await query(
-      `SELECT id FROM auctions WHERE status IN (?, ?)`,
-      [AUCTION.ACTIVE, AUCTION.SNIPE_HOLD]
+      `SELECT id FROM sesi_lelang WHERE status_sesi = ?`,
+      [AUCTION.ACTIVE]
     );
     for (const r of live) track(r.id);
-
-    const [inGrace] = await query(
-      `SELECT id, highest_bidder, seller_id, current_bid FROM auctions
-        WHERE status = ?`,
-      [AUCTION.ESCROW]
-    );
-    const defaultGraceSec = Math.max(0, await getConfig({ query }, 'settlement_grace_sec', 10));
-    for (const r of inGrace) {
-      if (r.highest_bidder == null || Number(r.highest_bidder) <= 0) {
-        log.warn(`engine: skipping ESCROW auction ${r.id} with missing highest_bidder`);
-        continue;
-      }
-      const winnerId = Number(r.highest_bidder);
-      const sellerId = Number(r.seller_id);
-      const amount = Number(r.current_bid);
-      const graceMs = defaultGraceSec * 1000;
-      scheduleGrace(r.id, winnerId, sellerId, amount, 0, graceMs);
-      log.info(`engine: re-scheduling ESCROW auction ${r.id} (grace ${graceMs}ms)`);
-    }
-    log.info(`engine: recovered ${live.length} live + ${inGrace.length} in-grace auctions`);
+    log.info(`engine: recovered ${live.length} active sessions`);
   }
 
-  /**
-   * Track a single newly-created live auction. Call this from the
-   * create-auction handler so a lot opened mid-run gets a timer
-   * without waiting for a process restart.
-   */
   function trackNew(auctionId) {
     track(auctionId);
   }
 
-  /** Stop all timers. Call on graceful shutdown. */
   function stop() {
     for (const [auctionId, t] of timers) { clearInterval(t); timers.delete(auctionId); }
     for (const [auctionId, g] of graceTimers) { clearTimeout(g); graceTimers.delete(auctionId); }
@@ -575,9 +438,10 @@ function createEngine(deps) {
     settleEscrow, settleExpired, releaseEscrow,
     pushAuctionState,
     getConfig,
+    computeFees,
     _runningTicks: runningTicks,
     _graceTimers: graceTimers,
   };
 }
 
-module.exports = { createEngine, parseDbTime, msToDb };
+module.exports = { createEngine, parseDbTime, msToDb, computeFees, roundHalfUp };
