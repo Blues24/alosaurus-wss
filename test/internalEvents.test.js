@@ -258,3 +258,43 @@ test('oversized body over real HTTP returns 413 instead of dropping socket', asy
     await new Promise((r) => srv.close(r));
   }
 });
+
+test('Modul 5 bid_baru and klaim_flash_sale broadcast to all sockets', async () => {
+  const reg = registry();
+  const a = fakeSocket();
+  const b = fakeSocket();
+  reg.add(1, a);
+  reg.add(2, b);
+  const handler = createInternalEvents({ userRegistry: reg.m, log: { warn: () => {}, info: () => {} }, internalSecret: 's3cret' });
+
+  const r1 = await post(handler, { secret: 's3cret', body: { version: 1, event: 'bid_baru', data: { id_riwayat_bid: 10, nominal_bid: 2500000 } } });
+  assert.strictEqual(r1._code, 202);
+  assert.strictEqual(JSON.parse(r1._body).delivered, 2);
+  assert.strictEqual(a._sent[0].data.bid_baru.nominal_bid, 2500000);
+
+  const r2 = await post(handler, { secret: 's3cret', body: { version: 1, event: 'klaim_flash_sale', data: { id_klaim: 3, harga_klaim: 500000 } } });
+  assert.strictEqual(r2._code, 202);
+  assert.strictEqual(JSON.parse(r2._body).delivered, 2);
+  assert.strictEqual(b._sent[1].data.klaim_flash_sale.id_klaim, 3);
+});
+
+test('Modul 5 notifikasi_live targets target_bidder or broadcasts when null', async () => {
+  const reg = registry();
+  const ws1 = fakeSocket();
+  const ws2 = fakeSocket();
+  reg.add(1, ws1);
+  reg.add(2, ws2);
+  const handler = createInternalEvents({ userRegistry: reg.m, log: { warn: () => {}, info: () => {} }, internalSecret: 's3cret' });
+
+  const targeted = await post(handler, { secret: 's3cret', body: { version: 1, event: 'notifikasi_live', data: { id_notifikasi: 1, pesan: 'khusus', target_bidder: 2 } } });
+  assert.strictEqual(targeted._code, 202);
+  assert.strictEqual(JSON.parse(targeted._body).delivered, 1);
+  assert.strictEqual(ws1._sent.length, 0);
+  assert.strictEqual(ws2._sent.length, 1);
+
+  const broadcast = await post(handler, { secret: 's3cret', body: { version: 1, event: 'notifikasi_live', data: { id_notifikasi: 2, pesan: 'semua', target_bidder: null } } });
+  assert.strictEqual(broadcast._code, 202);
+  assert.strictEqual(JSON.parse(broadcast._body).delivered, 2);
+  assert.strictEqual(ws1._sent.length, 1);
+  assert.strictEqual(ws2._sent.length, 2);
+});

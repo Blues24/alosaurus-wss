@@ -30,7 +30,13 @@
 
 const crypto = require('crypto');
 
-const KNOWN_ROOM_EVENTS = new Set(['auction.settled', 'auction.ended']);
+const KNOWN_ROOM_EVENTS = new Set([
+  'auction.settled',
+  'auction.ended',
+  'bid_baru',
+  'klaim_flash_sale',
+  'notifikasi_live',
+]);
 
 /* ------------------------------------------------------------------
  * Body / secret helpers
@@ -111,6 +117,14 @@ function targetsFor(event, data) {
     case 'auction.settled':
     case 'auction.ended':
       add(data && data.winner_id);
+      break;
+    case 'notifikasi_live':
+      // Targeted notification when target_bidder is set; otherwise room broadcast.
+      add(data && data.target_bidder);
+      break;
+    case 'bid_baru':
+    case 'klaim_flash_sale':
+      // Room-level live activity events for all authenticated listeners.
       break;
     default:
       break; // unknown event: no targets, no room fanout
